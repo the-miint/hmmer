@@ -13,6 +13,10 @@
  */
 #include <p7_config.h>
 
+#include <errno.h>
+#include <float.h>
+#include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -58,7 +62,9 @@ static int read_asc20hmm(P7_HMMFILE *hfp, ESL_ALPHABET **ret_abc, P7_HMM **opt_h
 
 static int   write_bin_string(FILE *fp, char *s);
 static int   read_bin_string (FILE *fp, char **ret_s);
-static float h2ascii2prob(char *s, float null);
+static int   read_real(const char *tok, int semicolon, float *ret_x);
+static int   ascii2prob(const char *tok, float *ret_p);
+static int   h2ascii2prob(const char *s, float null, float *ret_p);
 
 
 /*****************************************************************
@@ -1253,6 +1259,7 @@ read_asc30hmm(P7_HMMFILE *hfp, ESL_ALPHABET **ret_abc, P7_HMM **opt_hmm)
   char         *tok4 = NULL;
   int           alphatype;
   int           k,x;
+  float         val1, val2;
   off_t         offset = 0;
   int           status;
   uint32_t      statstracker = 0;
@@ -1408,11 +1415,13 @@ read_asc30hmm(P7_HMMFILE *hfp, ESL_ALPHABET **ret_abc, P7_HMM **opt_hmm)
 	    if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok2, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on STATS line"); /* MSV | VITERBI | FORWARD */
 	    if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok3, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on STATS line"); /* mu | tau */
 	    if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok4, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on STATS line"); /* lambda */
+	    if (read_real(tok3, FALSE, &val1)                                     != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid value on STATS line: should be a real number, not %s", tok3);  // miint: was atof(), unchecked
+	    if (read_real(tok4, FALSE, &val2)                                     != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid value on STATS line: should be a real number, not %s", tok4);
 	    if (strcasecmp(tok1, "LOCAL") == 0)
 	      {
-		if      (strcasecmp(tok2, "MSV")     == 0)  { hmm->evparam[p7_MMU]  = atof(tok3); hmm->evparam[p7_MLAMBDA] = atof(tok4); statstracker |= 0x1; }
-		else if (strcasecmp(tok2, "VITERBI") == 0)  { hmm->evparam[p7_VMU]  = atof(tok3); hmm->evparam[p7_VLAMBDA] = atof(tok4); statstracker |= 0x2; }
-		else if (strcasecmp(tok2, "FORWARD") == 0)  { hmm->evparam[p7_FTAU] = atof(tok3); hmm->evparam[p7_FLAMBDA] = atof(tok4); statstracker |= 0x4; }
+		if      (strcasecmp(tok2, "MSV")     == 0)  { hmm->evparam[p7_MMU]  = val1; hmm->evparam[p7_MLAMBDA] = val2; statstracker |= 0x1; }
+		else if (strcasecmp(tok2, "VITERBI") == 0)  { hmm->evparam[p7_VMU]  = val1; hmm->evparam[p7_VLAMBDA] = val2; statstracker |= 0x2; }
+		else if (strcasecmp(tok2, "FORWARD") == 0)  { hmm->evparam[p7_FTAU] = val1; hmm->evparam[p7_FLAMBDA] = val2; statstracker |= 0x4; }
 		else ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Failed to parse STATS, %s unrecognized as field 3", tok2);
 	      } else ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Failed to parse STATS, %s unrecognized as field 2", tok1);
 	  }
@@ -1421,11 +1430,12 @@ read_asc30hmm(P7_HMMFILE *hfp, ESL_ALPHABET **ret_abc, P7_HMM **opt_hmm)
 	    if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok1, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on STATS line"); /* LOCAL */
 	    if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok2, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on STATS line"); /* VLAMBDA | VMU | FTAU */
 	    if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok3, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on STATS line"); /* value */
+	    if (read_real(tok3, FALSE, &val1)                                     != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid value on STATS line: should be a real number, not %s", tok3);  // miint: was atof(), unchecked
 	    if (strcasecmp(tok1, "LOCAL") == 0)
 	      {
-		if      (strcasecmp(tok2, "VLAMBDA") == 0)  { hmm->evparam[p7_MLAMBDA] = hmm->evparam[p7_VLAMBDA] = hmm->evparam[p7_FLAMBDA] = atof(tok3);  statstracker |= 0x1; }
-		else if (strcasecmp(tok2, "VMU")     == 0)  {                            hmm->evparam[p7_MMU]     = hmm->evparam[p7_VMU]     = atof(tok3);  statstracker |= 0x2; }
-		else if (strcasecmp(tok2, "FTAU")    == 0)  {                                                       hmm->evparam[p7_FTAU]    = atof(tok3);  statstracker |= 0x4; }
+		if      (strcasecmp(tok2, "VLAMBDA") == 0)  { hmm->evparam[p7_MLAMBDA] = hmm->evparam[p7_VLAMBDA] = hmm->evparam[p7_FLAMBDA] = val1;  statstracker |= 0x1; }
+		else if (strcasecmp(tok2, "VMU")     == 0)  {                            hmm->evparam[p7_MMU]     = hmm->evparam[p7_VMU]     = val1;  statstracker |= 0x2; }
+		else if (strcasecmp(tok2, "FTAU")    == 0)  {                                                       hmm->evparam[p7_FTAU]    = val1;  statstracker |= 0x4; }
 		else ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Failed to parse STATS, %s unrecognized as field 3", tok2);
 	      } else ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Failed to parse STATS, %s unrecognized as field 2", tok1);
 	  }
@@ -1434,12 +1444,12 @@ read_asc30hmm(P7_HMMFILE *hfp, ESL_ALPHABET **ret_abc, P7_HMM **opt_hmm)
       else if (strcmp(tag, "GA") == 0) {
         if (abc == NULL)                                                                 ESL_XFAIL(eslEFORMAT, hfp->errbuf, "ALPH must precede GA");  // miint: abc == NULL dereferenced below
         if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok1, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on GA line");
-        hmm->cutoff[p7_GA1] = atof(tok1);
+        if (read_real(tok1, TRUE, &hmm->cutoff[p7_GA1])                      != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid value on GA line: should be a real number, not %s", tok1);  // miint: was atof(), unchecked
         if ( (abc->type == eslDNA || abc->type == eslRNA) ) { //if DNA, there's no need for a 2nd value (domain GA)
           hmm->cutoff[p7_GA2] = hmm->cutoff[p7_GA1];
         } else {
           if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok2, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on GA line");
-          hmm->cutoff[p7_GA2] = atof(tok2);
+          if (read_real(tok2, TRUE, &hmm->cutoff[p7_GA2])                    != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid value on GA line: should be a real number, not %s", tok2);
         }
         hmm->flags         |= p7H_GA;
       }
@@ -1447,12 +1457,12 @@ read_asc30hmm(P7_HMMFILE *hfp, ESL_ALPHABET **ret_abc, P7_HMM **opt_hmm)
       else if (strcmp(tag, "TC") == 0) {
         if (abc == NULL)                                                                 ESL_XFAIL(eslEFORMAT, hfp->errbuf, "ALPH must precede TC");  // miint: abc == NULL dereferenced below
         if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok1, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on TC line");
-        hmm->cutoff[p7_TC1] = atof(tok1);
+        if (read_real(tok1, TRUE, &hmm->cutoff[p7_TC1])                      != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid value on TC line: should be a real number, not %s", tok1);  // miint: was atof(), unchecked
         if ( (abc->type == eslDNA || abc->type == eslRNA) ) { //if DNA, there's no need for a 2nd value (domain GA)
           hmm->cutoff[p7_TC2] = hmm->cutoff[p7_TC1];
         } else {
           if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok2, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on TC line");
-          hmm->cutoff[p7_TC2] = atof(tok2);
+          if (read_real(tok2, TRUE, &hmm->cutoff[p7_TC2])                    != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid value on TC line: should be a real number, not %s", tok2);
         }
         hmm->flags         |= p7H_TC;
       }
@@ -1460,12 +1470,12 @@ read_asc30hmm(P7_HMMFILE *hfp, ESL_ALPHABET **ret_abc, P7_HMM **opt_hmm)
       else if (strcmp(tag, "NC") == 0) {
         if (abc == NULL)                                                                 ESL_XFAIL(eslEFORMAT, hfp->errbuf, "ALPH must precede NC");  // miint: abc == NULL dereferenced below
         if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok1, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on NC line");
-        hmm->cutoff[p7_NC1] = atof(tok1);
+        if (read_real(tok1, TRUE, &hmm->cutoff[p7_NC1])                      != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid value on NC line: should be a real number, not %s", tok1);  // miint: was atof(), unchecked
         if ( (abc->type == eslDNA || abc->type == eslRNA) ) { //if DNA, there's no need for a 2nd value (domain GA)
           hmm->cutoff[p7_NC2] = hmm->cutoff[p7_NC1];
         } else {
           if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok2, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on NC line");
-          hmm->cutoff[p7_NC2] = atof(tok2);
+          if (read_real(tok2, TRUE, &hmm->cutoff[p7_NC2])                    != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid value on NC line: should be a real number, not %s", tok2);
         }
         hmm->flags         |= p7H_NC;
       }
@@ -1492,7 +1502,7 @@ read_asc30hmm(P7_HMMFILE *hfp, ESL_ALPHABET **ret_abc, P7_HMM **opt_hmm)
   if (strcmp(tok1, "COMPO") == 0) {
     for (x = 0; x < abc->K; x++)  {
       if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok1, NULL))     != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on COMPO line");
-      hmm->compo[x] = (*tok1 == '*' ? 0.0 : expf(-1.0 * atof(tok1)));
+      if (ascii2prob(tok1, &hmm->compo[x])                                    != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid value on COMPO line: should be a real number or *, not %s", tok1);  // miint: was atof(), unchecked
     }
     hmm->flags |= p7H_COMPO;
     if ((status = esl_fileparser_NextLine(hfp->efp))                          != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Premature end of data after COMPO line");  
@@ -1500,15 +1510,15 @@ read_asc30hmm(P7_HMMFILE *hfp, ESL_ALPHABET **ret_abc, P7_HMM **opt_hmm)
   }
   /* First two lines are node 0: insert emissions, then transitions from node 0 (begin) */
 
-  hmm->ins[0][0] = (*tok1 == '*' ? 0.0 : expf(-1.0 *atof(tok1)));
+  if (ascii2prob(tok1, &hmm->ins[0][0])                                       != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid insert emission on node 0: should be a real number or *, not %s", tok1);  // miint: was atof(), unchecked
   for (x = 1; x < abc->K; x++) {
     if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok1, NULL))       != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on insert line, node 0: expected %d, got %d\n", abc->K, x);
-    hmm->ins[0][x] = (*tok1 == '*' ? 0.0 : expf(-1.0 *atof(tok1)));
+    if (ascii2prob(tok1, &hmm->ins[0][x])                                     != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid insert emission on node 0: should be a real number or *, not %s", tok1);
   }
   if ((status = esl_fileparser_NextLine(hfp->efp))                            != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Premature end of data in main model: no node 0 transition line");
   for (x = 0; x < p7H_NTRANSITIONS; x++) {
     if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok1, NULL))       != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on begin (0) transition line");
-    hmm->t[0][x] = (*tok1 == '*' ? 0.0 : expf(-1.0 *atof(tok1)));
+    if (ascii2prob(tok1, &hmm->t[0][x])                                       != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid transition on node 0: should be a real number or *, not %s", tok1);
   }
 
   /* The main model section. */
@@ -1521,7 +1531,7 @@ read_asc30hmm(P7_HMMFILE *hfp, ESL_ALPHABET **ret_abc, P7_HMM **opt_hmm)
       
       for (x = 0; x < abc->K; x++) {
 	if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok1, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few probability fields on match line, node %d: expected %d, got %d\n", k, abc->K, x);
-	hmm->mat[k][x] = (*tok1 == '*' ? 0.0 : expf(-1.0 *atof(tok1)));
+	if (ascii2prob(tok1, &hmm->mat[k][x])                                 != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid match emission on node %d: should be a real number or *, not %s", k, tok1);  // miint: was atof(), unchecked
       }
       
       if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok1, NULL))     != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Missing MAP field on match line for node %d: should at least be -", k);
@@ -1547,12 +1557,12 @@ read_asc30hmm(P7_HMMFILE *hfp, ESL_ALPHABET **ret_abc, P7_HMM **opt_hmm)
       if ((status = esl_fileparser_NextLine(hfp->efp))                        != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Premature end of data in main model: no insert emission line, node %d", k);
       for (x = 0; x < abc->K; x++) {
 	if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok1, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few probability fields on insert line, node %d: expected %d, got %d\n", k, abc->K, x);
-	hmm->ins[k][x] = (*tok1 == '*' ? 0.0 : expf(-1.0 *atof(tok1)));
+	if (ascii2prob(tok1, &hmm->ins[k][x])                                 != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid insert emission on node %d: should be a real number or *, not %s", k, tok1);
       }
       if ((status = esl_fileparser_NextLine(hfp->efp))                        != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Premature end of data in main model: no transition line, node %d", k);
       for (x = 0; x < p7H_NTRANSITIONS; x++) {
 	if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok1, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few probability fields on transition line, node %d: expected %d, got %d\n", k, abc->K, x);
-	hmm->t[k][x] = (*tok1 == '*' ? 0.0 : expf(-1.0 *atof(tok1)));
+	if (ascii2prob(tok1, &hmm->t[k][x])                                   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid transition on node %d: should be a real number or *, not %s", k, tok1);
       }
     }
 
@@ -1842,24 +1852,24 @@ read_asc20hmm(P7_HMMFILE *hfp, ESL_ALPHABET **ret_abc, P7_HMM **opt_hmm)
       else if (strcmp(tag, "GA") == 0) {
         if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok1, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on GA line");
         if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok2, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on GA line");
-        hmm->cutoff[p7_GA1] = atof(tok1);
-        hmm->cutoff[p7_GA2] = atof(tok2);
+        if (read_real(tok1, TRUE, &hmm->cutoff[p7_GA1])                      != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid value on GA line: should be a real number, not %s", tok1);  // miint: was atof(), unchecked
+        if (read_real(tok2, TRUE, &hmm->cutoff[p7_GA2])                      != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid value on GA line: should be a real number, not %s", tok2);
         hmm->flags         |= p7H_GA;
       }
 
       else if (strcmp(tag, "TC") == 0) {
         if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok1, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on TC line");
         if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok2, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on TC line");
-        hmm->cutoff[p7_TC1] = atof(tok1);
-        hmm->cutoff[p7_TC2] = atof(tok2);
+        if (read_real(tok1, TRUE, &hmm->cutoff[p7_TC1])                      != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid value on TC line: should be a real number, not %s", tok1);  // miint: was atof(), unchecked
+        if (read_real(tok2, TRUE, &hmm->cutoff[p7_TC2])                      != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid value on TC line: should be a real number, not %s", tok2);
         hmm->flags         |= p7H_TC;
       }
 
       else if (strcmp(tag, "NC") == 0) {
         if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok1, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on NC line");
         if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok2, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on NC line");
-        hmm->cutoff[p7_NC1] = atof(tok1);
-        hmm->cutoff[p7_NC2] = atof(tok2);
+        if (read_real(tok1, TRUE, &hmm->cutoff[p7_NC1])                      != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid value on NC line: should be a real number, not %s", tok1);  // miint: was atof(), unchecked
+        if (read_real(tok2, TRUE, &hmm->cutoff[p7_NC2])                      != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid value on NC line: should be a real number, not %s", tok2);
         hmm->flags         |= p7H_NC;
       }
 
@@ -1867,7 +1877,7 @@ read_asc20hmm(P7_HMMFILE *hfp, ESL_ALPHABET **ret_abc, P7_HMM **opt_hmm)
         if (abc == NULL || abc->type == eslUNKNOWN) ESL_XFAIL(eslEFORMAT, hfp->errbuf, "ALPH must precede NULE in HMMER2 save files");  // miint: abc == NULL dereferenced
         for (x = 0; x < abc->K; x++) {
           if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok1, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few fields on NULE line");
-          null[x] = h2ascii2prob(tok1, 1./(float)abc->K);
+          if (h2ascii2prob(tok1, 1./(float)abc->K, &null[x])                  != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid score on NULE line: should be an integer or *, not %s", tok1);  // miint: was atoi(), unchecked
         }
         saw_nule = TRUE;
       }
@@ -1891,9 +1901,9 @@ read_asc20hmm(P7_HMMFILE *hfp, ESL_ALPHABET **ret_abc, P7_HMM **opt_hmm)
   if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok1, NULL))         != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Premature end of data before main model section");
   if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok2, NULL))         != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Premature end of data before main model section");
   if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok3, NULL))         != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Premature end of data before main model section");
-  hmm->t[0][p7H_MM] = h2ascii2prob(tok1, 1.0);    // B->M1 
+  if (h2ascii2prob(tok1, 1.0, &hmm->t[0][p7H_MM])                             != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid transition on node 0: should be an integer or *, not %s", tok1);  // B->M1; miint: was atoi(), unchecked
   hmm->t[0][p7H_MI] = 0.0;                        // B->I0 
-  hmm->t[0][p7H_MD] = h2ascii2prob(tok3, 1.0);    // B->D1 
+  if (h2ascii2prob(tok3, 1.0, &hmm->t[0][p7H_MD])                             != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid transition on node 0: should be an integer or *, not %s", tok3);  // B->D1
   hmm->t[0][p7H_IM] = 1.0;
   hmm->t[0][p7H_II] = 0.0;
   hmm->t[0][p7H_DM] = 1.0;
@@ -1910,7 +1920,7 @@ read_asc20hmm(P7_HMMFILE *hfp, ESL_ALPHABET **ret_abc, P7_HMM **opt_hmm)
       /* Line 1: match emissions; optional map info */
       for (x = 0; x < abc->K; x++) {
         if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok1, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few probability fields on match line, node %d: expected %d, got %d\n", k, abc->K, x);
-        hmm->mat[k][x] = h2ascii2prob(tok1, null[x]);
+        if (h2ascii2prob(tok1, null[x], &hmm->mat[k][x])                      != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid match emission on node %d: should be an integer or *, not %s", k, tok1);  // miint: was atoi(), unchecked
       }
       if (hmm->flags & p7H_MAP) {
         if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok1, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Missing MAP field on match line for node %d: should at least be -", k);
@@ -1930,7 +1940,7 @@ read_asc20hmm(P7_HMMFILE *hfp, ESL_ALPHABET **ret_abc, P7_HMM **opt_hmm)
       if (k < hmm->M) {    /* ignore last insert transition line; H3/H2 not compatible there */
         for (x = 0; x < p7H_NTRANSITIONS; x++) {
           if ((status = esl_fileparser_GetTokenOnLine(hfp->efp, &tok1, NULL))   != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Too few probability fields on transition line, node %d: expected %d, got %d\n", k, abc->K, x);
-          hmm->t[k][x] = h2ascii2prob(tok1, 1.0);
+          if (h2ascii2prob(tok1, 1.0, &hmm->t[k][x])                          != eslOK)  ESL_XFAIL(eslEFORMAT, hfp->errbuf, "Invalid transition on node %d: should be an integer or *, not %s", k, tok1);
         }
       }
     }
@@ -2206,10 +2216,64 @@ read_bin_string(FILE *fp, char **ret_s)
   return status;
 }
 
-static float
-h2ascii2prob(char *s, float null)
+/* read_real()
+ * miint: reads token <tok> as a real number into <*ret_x>. The whole
+ * token must be one number in strtod()'s form, finite and within a
+ * float's range; with <semicolon>, it may end in ';', as Pfam ends a
+ * cutoff line. Returns eslOK, or eslEFORMAT with <*ret_x> untouched.
+ * The parsers read these fields with atof(), unchecked: "xx" read as
+ * 0, "1.5x" as 1.5, and "nan" and "inf" as themselves.
+ */
+static int
+read_real(const char *tok, int semicolon, float *ret_x)
 {
-  return ((*s == '*') ? 0. : null * exp( atoi(s) * 0.00069314718));
+  char   *end;
+  double  x = strtod(tok, &end);
+
+  if (end == tok)                return eslEFORMAT;
+  if (semicolon && *end == ';')  end++;
+  if (*end != '\0')              return eslEFORMAT;
+  if (! (fabs(x) <= FLT_MAX))    return eslEFORMAT;   /* NaN, infinite, or beyond a float */
+  *ret_x = x;
+  return eslOK;
+}
+
+/* ascii2prob()
+ * miint: a probability field of a HMMER3 profile: "*" is 0, and
+ * anything else a negative log probability (read_real()), returned as
+ * its probability. Returns eslOK, or eslEFORMAT with <*ret_p>
+ * untouched.
+ */
+static int
+ascii2prob(const char *tok, float *ret_p)
+{
+  float x;
+
+  if (strcmp(tok, "*") == 0)               { *ret_p = 0.0; return eslOK; }
+  if (read_real(tok, FALSE, &x) != eslOK)  return eslEFORMAT;
+  *ret_p = expf(-1.0 * x);
+  return eslOK;
+}
+
+/* h2ascii2prob()
+ * A score field of a HMMER2 profile, as a probability: "*" is 0, and
+ * anything else an integer score, converted with <null>.
+ * miint: the score must be the whole token and fit in an int; it was
+ * read with atoi(), unchecked, so "xx", "nan" and "inf" read as 0 and
+ * "12.5" as 12. Returns eslOK, or eslEFORMAT with <*ret_p> untouched.
+ */
+static int
+h2ascii2prob(const char *s, float null, float *ret_p)
+{
+  char *end;
+  long  sc;
+
+  if (strcmp(s, "*") == 0) { *ret_p = 0.; return eslOK; }
+  errno = 0;
+  sc    = strtol(s, &end, 10);
+  if (end == s || *end != '\0' || errno == ERANGE || sc < INT_MIN || sc > INT_MAX) return eslEFORMAT;
+  *ret_p = null * exp( (int) sc * 0.00069314718);
+  return eslOK;
 }
 /*---------------- end, private utilities -----------------------*/
 
