@@ -166,3 +166,20 @@ implementation with POSIX threads on.
   nonzero seed, the pipeline resets its RNG to that seed before each stochastic trace ensemble
   (`region_trace_ensemble()`, `src/p7_domaindef.c`). So a target's domains depend neither on `--cpu` nor on the
   targets searched before it. `--seed 0` turns the reset off, and results are then not reproducible.
+
+### `oracle_hmmsearch`
+
+`hmmsearch` rounds what it prints, and prints only the domains it reports. `miint/oracle_hmmsearch.c` runs the
+same pipeline: `hmmsearch`'s options, its `serial_loop()`, then the sort and the thresholds. For each reported
+sequence, it prints every domain HMMER defined, each value at full precision (`%.17g`), as tab-separated
+columns. The tests of duckdb-miint's `search_sequences_hmmsearch` take their expected values from it.
+
+It differs from the CLI in one way, which `search_sequences_hmmsearch` shares: unless `-Z` is given, Z is the
+number of target sequences from the start. The reported rows are the same either way. Build it in the tree above,
+after `make`:
+
+```sh
+cc -O2 -Wall -Isrc -Ieasel -o oracle_hmmsearch miint/oracle_hmmsearch.c \
+  src/libhmmer.a easel/libeasel.a libdivsufsort/libdivsufsort.a -lpthread -lm
+./oracle_hmmsearch tutorial/fn3.hmm tutorial/7LESS_DROME
+```
