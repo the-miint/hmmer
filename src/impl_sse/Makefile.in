@@ -55,6 +55,7 @@ UTESTS = @MPI_UTESTS@\
 	msvfilter_utest\
 	null2_utest\
 	optacc_utest\
+	p7_omx_utest\
 	stotrace_utest\
 	vitfilter_utest
 

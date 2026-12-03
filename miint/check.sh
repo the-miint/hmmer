@@ -181,6 +181,76 @@ check_ftz_daz() {
 }
 want ftz-daz-off && check_ftz_daz
 
+# --- alloc-failure, alloc-failure-asan: a failed allocation in a search --
+# miint runs the search inside the host process, and under WebAssembly
+# malloc() returns NULL once the heap can't grow. miint/
+# alloc_failure_check.c fails each allocation of one p7_Pipeline() call
+# in turn; each must come back as eslEMEM, without a crash, and leave a
+# pipeline whose later searches match a new pipeline's. It wraps malloc,
+# calloc and realloc with the linker's --wrap (GNU ld, lld). Two pairs:
+# globins4 vs globins45, failing on its first sequence; fn3 vs globins45
+# plus 7LESS_DROME (the tutorial's UniProt file, written as FASTA by the
+# build's esl-reformat), failing on 7LESS_DROME, which fn3 hits.
+# alloc-failure-asan runs the same under AddressSanitizer, which reports
+# a heap overflow or use after free that doesn't crash; a report ends
+# the child with exit 86.
+ALLOC="$ROOT/build-miint-alloc"
+ALLOC_ASAN="$ROOT/build-miint-alloc-asan"
+WRAP="-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc"
+ASAN="-fsanitize=address -fno-omit-frame-pointer"
+
+# Build HMMER and the driver in <dir> with extra compiler flags, then
+# fail each allocation for both pairs. <name> is the check's name.
+run_alloc_failure() { # name dir cflags
+  local name=$1 dir=$2 cflags=$3 bin="$2/alloc_failure_check" seqs="$2/globins45_7LESS_DROME.fa"
+  local pair model seqfile target log rc
+  local nbad ncall nok nafter why=""
+  if [ -z "$cflags" ]; then build "$dir"; else build "$dir" CFLAGS="-O1 -g $cflags" LDFLAGS="$cflags"; fi ||
+    { fail "$name" "build failed"; return; }
+  if ! step "$dir/alloc_failure_check.log" ${CC:-cc} -O2 -g -Wall $cflags -I"$dir/src" -I"$dir/easel" -I"$ROOT/src" \
+         -I"$ROOT/easel" -o "$bin" "$ROOT/miint/alloc_failure_check.c" "$dir/src/libhmmer.a" "$dir/easel/libeasel.a" \
+         "$dir/libdivsufsort/libdivsufsort.a" -lpthread -lm $WRAP; then
+    fail "$name" "could not build miint/alloc_failure_check.c"; return
+  fi
+  if ! cp "$ROOT/tutorial/globins45.fa" "$seqs" ||
+     ! "$dir/easel/miniapps/esl-reformat" fasta "$ROOT/tutorial/7LESS_DROME" >> "$seqs"; then
+    fail "$name" "could not write $seqs"; return
+  fi
+  for pair in "globins4 $ROOT/tutorial/globins45.fa MYG_ESCGI" "fn3 $seqs 7LESS_DROME"; do
+    set -- $pair; model=$1; seqfile=$2; target=$3; log="$dir/$model-$target.log"
+    ASAN_OPTIONS=exitcode=86:detect_leaks=0 "$bin" "$ROOT/tutorial/$model.hmm" "$seqfile" "$target" > "$log" 2>&1; rc=$?
+    case $rc in
+      0) ;;
+      1) nbad=$(grep -c $'\tFAIL\t' "$log")
+         ncall=$(grep -c -E $'\tFAIL\t(crashed|hung|died) in the failing call' "$log")
+         nok=$(grep -c $'\tFAIL\treturned eslOK' "$log")
+         nafter=$(grep -c -E $'\tFAIL\treturned eslEMEM, then (crashed|hung|died)' "$log")
+         why+="$model on $target, $nbad of $(sed -n 's/^# \([0-9]*\) injections.*/\1/p' "$log") injections failed:"
+         why+=" $ncall crashed in the call, $nok returned eslOK, $nafter crashed after it,"
+         why+=" $((nbad - ncall - nok - nafter)) other (log: $log); " ;;
+      *) fail "$name" "premise not met for $model on $target: $(tail -n 1 "$log")"; return ;;
+    esac
+  done
+  if [ -z "$why" ]; then pass "$name"; else fail "$name" "${why%; }"; fi
+}
+check_alloc_failure() {
+  if ! echo 'int main(void){return 0;}' | ${CC:-cc} -x c -o /dev/null - $WRAP > /dev/null 2>&1; then
+    skip "alloc-failure" "the linker lacks --wrap"; return
+  fi
+  run_alloc_failure "alloc-failure" "$ALLOC" ""
+}
+check_alloc_failure_asan() {
+  if ! echo 'int main(void){return 0;}' | ${CC:-cc} -x c -o /dev/null - $WRAP > /dev/null 2>&1; then
+    skip "alloc-failure-asan" "the linker lacks --wrap"; return
+  fi
+  if ! echo 'int main(void){return 0;}' | ${CC:-cc} $ASAN -x c -o /dev/null - > /dev/null 2>&1; then
+    skip "alloc-failure-asan" "${CC:-cc} lacks -fsanitize=address"; return
+  fi
+  run_alloc_failure "alloc-failure-asan" "$ALLOC_ASAN" "$ASAN"
+}
+want alloc-failure      && check_alloc_failure
+want alloc-failure-asan && check_alloc_failure_asan
+
 # --- summary ------------------------------------------------------------
 echo "----"
 echo "$npass passed, $nfail failed, ${#skipped[@]} skipped"

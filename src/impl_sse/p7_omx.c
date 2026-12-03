@@ -3,6 +3,8 @@
  * Contents:
  *   1. The P7_OMX structure: a dynamic programming matrix
  *   2. Debugging dumps of P7_OMX structures
+ *   3. Unit tests
+ *   4. Test driver
  * 
  * See also:
  *   p7_omx.ai - figure illustrating the layout of a P7_OMX.
@@ -25,6 +27,13 @@
 
 #include "hmmer.h"
 #include "impl_sse.h"
+
+#ifdef p7OMX_TESTDRIVE
+/* In the test driver, this file's functions reallocate through the unit tests' utest_realloc(), which
+ * can fail a chosen call. */
+static void *utest_realloc(void *p, size_t size);
+#define realloc(p, size) utest_realloc((p), (size))
+#endif
 
 /*****************************************************************
  * 1. The P7_OMX structure: a dynamic programming matrix
@@ -620,3 +629,176 @@ ERROR:
 /*------------- end, debugging dumps of P7_OMX ------------------*/
 
 
+
+/*****************************************************************
+ * 3. Unit tests
+ *****************************************************************/
+#ifdef p7OMX_TESTDRIVE
+#undef realloc                  /* utest_realloc() calls the real one */
+#include <string.h>
+
+#include "esl_random.h"
+#include "esl_randomseq.h"
+
+static int utest_nrealloc        = 0;  /* reallocations so far, since a test last set it to 0 */
+static int utest_realloc_fail_at = 0;  /* which one fails, counting from 1; 0: none */
+
+/* This file's realloc() in the test driver (see the top of the file). It fails the
+ * <utest_realloc_fail_at>'th call. Every other call moves the block, as realloc() is free to do, so
+ * a pointer still into the old block points at freed memory, which a test can detect.
+ */
+static void *
+utest_realloc(void *p, size_t size)
+{
+  void *q;
+
+  if (++utest_nrealloc == utest_realloc_fail_at) return NULL;
+  if ((p = realloc(p, size)) == NULL) return NULL;
+  if ((q = malloc(size))     == NULL) return p;
+  memcpy(q, p, size);
+  free(p);
+  return q;
+}
+
+/* Do <ox>'s pointers lie where p7_omx_Create() puts them for its shape: each valid row in its main
+ * matrix at that row's offset, and the X rows in theirs?
+ */
+static int
+omx_is_consistent(const P7_OMX *ox)
+{
+  char *dp = (char *) ( ( (unsigned long int) ((char *) ox->dp_mem + 15) & (~0xf)));
+  char *xp = (char *) ( ( (unsigned long int) ((char *) ox->x_mem  + 15) & (~0xf)));
+  int   i;
+
+  if (ox->validR < 1 || ox->validR > ox->allocR)                     return FALSE;
+  if ((int64_t) ox->validR * (int64_t) ox->allocQ4 * 4 > ox->ncells) return FALSE;
+  if ((char *) ox->xmx != xp)                                        return FALSE;
+  for (i = 0; i < ox->validR; i++)
+    {
+      if ((char *) ox->dpf[i] != dp + sizeof(__m128)  * (int64_t) i * (int64_t) ox->allocQ4 * p7X_NSCELLS) return FALSE;
+      if ((char *) ox->dpw[i] != dp + sizeof(__m128i) * (int64_t) i * (int64_t) ox->allocQ8 * p7X_NSCELLS) return FALSE;
+      if ((char *) ox->dpb[i] != dp + sizeof(__m128i) * (int64_t) i * (int64_t) ox->allocQ16)              return FALSE;
+    }
+  return TRUE;
+}
+
+/* utest_GrowTo_failure()
+ * A p7_omx_GrowTo() that fails must leave a matrix that can be grown again and used.
+ *
+ * Each case starts from a matrix for a small model and sequence, used once, and asks for one big
+ * enough for a bigger model and sequence: that reallocates the main matrix, the X rows and the three
+ * sets of row pointers, in that order. Case 0 asks for a main matrix too big for any address space
+ * (64-bit hosts only); case k fails the k'th reallocation. Each must return eslEMEM. Then the same
+ * matrix is grown to the small size, and then the big one. Each time its pointers must lie inside it,
+ * and Forward must give the score it gives on a new matrix.
+ *
+ * Prints each failure; returns how many there were.
+ */
+static int
+utest_GrowTo_failure(ESL_RANDOMNESS *r, ESL_ALPHABET *abc, P7_BG *bg)
+{
+  char        *msg  = "p7_omx GrowTo failure unit test: setup failed";
+  int          M[2] = { 20, 145 };
+  int          L[2] = { 30, 200 };
+  P7_OPROFILE *om[2];
+  ESL_DSQ     *dsq[2];
+  float        new_sc[2];
+  float        sc;
+  P7_OMX      *ox;
+  int          nrealloc;
+  int          k, s, status;
+  int          nfail = 0;
+
+  for (s = 0; s < 2; s++)
+    {
+      if (p7_oprofile_Sample(r, abc, bg, M[s], L[s], NULL, NULL, &om[s]) != eslOK) esl_fatal(msg);
+      if ((dsq[s] = malloc(sizeof(ESL_DSQ) * (L[s]+2)))                  == NULL)  esl_fatal(msg);
+      if (esl_rsq_xfIID(r, bg->f, abc->K, L[s], dsq[s])                  != eslOK) esl_fatal(msg);
+      if ((ox = p7_omx_Create(M[s], L[s], L[s]))                         == NULL)  esl_fatal(msg);
+      if (p7_Forward(dsq[s], L[s], om[s], ox, &new_sc[s])                != eslOK) esl_fatal(msg);
+      p7_omx_Destroy(ox);
+    }
+
+  /* How many reallocations does growing the small matrix to the big size make? */
+  if ((ox = p7_omx_Create(M[0], L[0], L[0])) == NULL) esl_fatal(msg);
+  utest_nrealloc = 0;
+  if (p7_omx_GrowTo(ox, M[1], L[1], L[1]) != eslOK) esl_fatal(msg);
+  nrealloc = utest_nrealloc;
+  p7_omx_Destroy(ox);
+
+  for (k = 0; k <= nrealloc; k++)
+    {
+      if (k == 0 && sizeof(size_t) < 8) continue;
+      if ((ox = p7_omx_Create(M[0], L[0], L[0]))   == NULL)  esl_fatal(msg);
+      if (p7_Forward(dsq[0], L[0], om[0], ox, &sc) != eslOK) esl_fatal(msg);
+
+      utest_nrealloc        = 0;
+      utest_realloc_fail_at = k;
+      status = (k == 0 ? p7_omx_GrowTo(ox, 1 << 28, (1 << 30) - 1, L[1]) : p7_omx_GrowTo(ox, M[1], L[1], L[1]));
+      utest_realloc_fail_at = 0;
+      if (status != eslEMEM)
+        { printf("FAIL GrowTo case %d of %d: returned %d, not eslEMEM\n", k, nrealloc, status); nfail++; }
+
+      for (s = 0; s < 2; s++)
+        {
+          if ((status = p7_omx_GrowTo(ox, M[s], L[s], L[s])) != eslOK)
+            { printf("FAIL GrowTo case %d of %d: growing it then to M=%d L=%d returned %d\n", k, nrealloc, M[s], L[s], status); nfail++; break; }
+          if (! omx_is_consistent(ox))
+            { printf("FAIL GrowTo case %d of %d: grown then to M=%d L=%d, its pointers aren't into its own memory\n", k, nrealloc, M[s], L[s]); nfail++; continue; }
+          if ((status = p7_Forward(dsq[s], L[s], om[s], ox, &sc)) != eslOK || sc != new_sc[s])
+            { printf("FAIL GrowTo case %d of %d: grown then to M=%d L=%d, Forward returned %d, score %g, not %g\n", k, nrealloc, M[s], L[s], status, sc, new_sc[s]); nfail++; }
+        }
+      p7_omx_Destroy(ox);
+    }
+
+  for (s = 0; s < 2; s++) { p7_oprofile_Destroy(om[s]); free(dsq[s]); }
+  return nfail;
+}
+#endif /*p7OMX_TESTDRIVE*/
+/*---------------------- end, unit tests ------------------------*/
+
+
+/*****************************************************************
+ * 4. Test driver
+ *****************************************************************/
+#ifdef p7OMX_TESTDRIVE
+/*
+   make p7_omx_utest         (in src/impl_sse of a build tree)
+   ./p7_omx_utest
+ */
+#include "esl_getopts.h"
+
+static ESL_OPTIONS options[] = {
+  /* name           type      default  env  range toggles reqs incomp  help                                       docgroup*/
+  { "-h",        eslARG_NONE,   FALSE, NULL, NULL,  NULL,  NULL, NULL, "show brief help on version and usage",           0 },
+  { "-s",        eslARG_INT,     "42", NULL, NULL,  NULL,  NULL, NULL, "set random number seed to <n>",                  0 },
+  {  0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+};
+static char usage[]  = "[-options]";
+static char banner[] = "test driver for the SSE P7_OMX DP matrix";
+
+int
+main(int argc, char **argv)
+{
+  ESL_GETOPTS    *go    = p7_CreateDefaultApp(options, 0, argc, argv, banner, usage);
+  ESL_RANDOMNESS *r     = esl_randomness_CreateFast(esl_opt_GetInteger(go, "-s"));
+  ESL_ALPHABET   *abc   = NULL;
+  P7_BG          *bg    = NULL;
+  int             nfail = 0;
+
+  p7_FLogsumInit();
+  esl_exception_SetHandler(&esl_nonfatal_handler);   /* the tests make allocations fail */
+
+  if ((abc = esl_alphabet_Create(eslAMINO)) == NULL) esl_fatal("failed to create alphabet");
+  if ((bg  = p7_bg_Create(abc))             == NULL) esl_fatal("failed to create null model");
+
+  nfail += utest_GrowTo_failure(r, abc, bg);
+
+  p7_bg_Destroy(bg);
+  esl_alphabet_Destroy(abc);
+  esl_randomness_Destroy(r);
+  esl_getopts_Destroy(go);
+  if (nfail) esl_fatal("p7_omx unit tests: %d failed", nfail);
+  return eslOK;
+}
+#endif /*p7OMX_TESTDRIVE*/
