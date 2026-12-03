@@ -468,8 +468,9 @@ p7_domaindef_ByPosteriorHeuristics(const ESL_SQ *sq, const ESL_SQ *ntsq, P7_OPRO
 
                   /*the !long_target argument will cause the function to recompute null2
                    * scores if this is part of a long_target (nhmmer) pipeline */
-                  if (rescore_isolated_domain(ddef, om, sq, ntsq, fwd, bck, i2, j2, TRUE, bg, long_target, bg_tmp, scores_arr, fwd_emissions_arr) == eslOK)
-                       last_j2 = j2;
+                  status = rescore_isolated_domain(ddef, om, sq, ntsq, fwd, bck, i2, j2, TRUE, bg, long_target, bg_tmp, scores_arr, fwd_emissions_arr);
+                  if      (status == eslOK)   last_j2 = j2;
+                  else if (status != eslFAIL) goto ERROR;   /* eslFAIL: no domain identified, which is normal */
             }
             p7_spensemble_Reuse(ddef->sp);
             p7_trace_Reuse(ddef->tr);
@@ -478,7 +479,8 @@ p7_domaindef_ByPosteriorHeuristics(const ESL_SQ *sq, const ESL_SQ *ntsq, P7_OPRO
         {
             /* The region looks simple, single domain; convert the region to an envelope. */
             ddef->nenvelopes++;
-            rescore_isolated_domain(ddef, om, sq, ntsq, fwd, bck, i, j, FALSE, bg, long_target, bg_tmp, scores_arr, fwd_emissions_arr);
+            status = rescore_isolated_domain(ddef, om, sq, ntsq, fwd, bck, i, j, FALSE, bg, long_target, bg_tmp, scores_arr, fwd_emissions_arr);
+            if (status != eslOK && status != eslFAIL) goto ERROR;   /* eslFAIL: no domain identified, which is normal */
         }
         i     = -1;
         triggered = FALSE;
@@ -844,8 +846,8 @@ rescore_isolated_domain(P7_DOMAINDEF *ddef, P7_OPROFILE *om, const ESL_SQ *sq, c
     if ((status = reparameterize_model (bg, om, sq, i, j-i+1, fwd_emissions_arr, bg_tmp->f, scores_arr)) != eslOK) goto ERROR;
   }
 
-  p7_Forward (sq->dsq + i-1, Ld, om,      ox1, &envsc);
-  p7_Backward(sq->dsq + i-1, Ld, om, ox1, ox2, NULL);
+  if ((status = p7_Forward (sq->dsq + i-1, Ld, om,      ox1, &envsc)) != eslOK) goto ERROR;
+  if ((status = p7_Backward(sq->dsq + i-1, Ld, om, ox1, ox2, NULL))   != eslOK) goto ERROR;
 
   status = p7_Decoding(om, ox1, ox2, ox2);      /* <ox2> is now overwritten with post probabilities     */
   if (status == eslERANGE) { /* rare: numeric overflow; domain is assumed to be repetitive garbage [J3/119-121] */
@@ -856,8 +858,8 @@ rescore_isolated_domain(P7_DOMAINDEF *ddef, P7_OPROFILE *om, const ESL_SQ *sq, c
   }
 
   /* Find an optimal accuracy alignment */
-  p7_OptimalAccuracy(om, ox2, ox1, &oasc);      /* <ox1> is now overwritten with OA scores              */
-  p7_OATrace        (om, ox2, ox1, ddef->tr);   /* <tr>'s seq coords are offset by i-1, rel to orig dsq */
+  if ((status = p7_OptimalAccuracy(om, ox2, ox1, &oasc))    != eslOK) goto ERROR;  /* <ox1> is now overwritten with OA scores              */
+  if ((status = p7_OATrace        (om, ox2, ox1, ddef->tr)) != eslOK) goto ERROR;  /* <tr>'s seq coords are offset by i-1, rel to orig dsq */
 
   /* hack the trace's sq coords to be correct w.r.t. original dsq */
   for (z = 0; z < ddef->tr->N; z++)
@@ -869,8 +871,8 @@ rescore_isolated_domain(P7_DOMAINDEF *ddef, P7_OPROFILE *om, const ESL_SQ *sq, c
     ddef->nalloc *= 2;
   }
   dom = &(ddef->dcl[ddef->ndom]);
-  dom->ad             = p7_alidisplay_Create(ddef->tr, 0, om, sq, ntsq);
   dom->scores_per_pos = NULL;
+  if ((dom->ad = p7_alidisplay_Create(ddef->tr, 0, om, sq, ntsq)) == NULL) { status = eslEMEM; goto ERROR; }
 
 
   /* For long target DNA, it's common to see a huge envelope (>1Kb longer than alignment), usually
@@ -899,8 +901,8 @@ rescore_isolated_domain(P7_DOMAINDEF *ddef, P7_OPROFILE *om, const ESL_SQ *sq, c
         if ((status = reparameterize_model (bg, om, sq, i, Ld, fwd_emissions_arr, bg_tmp->f, scores_arr)) != eslOK) goto ERROR;
       }
 
-      p7_Forward (sq->dsq + i-1, Ld, om,      ox1, &envsc);
-      p7_Backward(sq->dsq + i-1, Ld, om, ox1, ox2, NULL);
+      if ((status = p7_Forward (sq->dsq + i-1, Ld, om,      ox1, &envsc)) != eslOK) goto ERROR;
+      if ((status = p7_Backward(sq->dsq + i-1, Ld, om, ox1, ox2, NULL))   != eslOK) goto ERROR;
 
       status = p7_Decoding(om, ox1, ox2, ox2);      /* <ox2> is now overwritten with post probabilities     */
       if (status == eslERANGE) { /* rare: numeric overflow; domain is assumed to be repetitive garbage [J3/119-121] */
@@ -910,9 +912,9 @@ rescore_isolated_domain(P7_DOMAINDEF *ddef, P7_OPROFILE *om, const ESL_SQ *sq, c
       }
 
       /* Find an optimal accuracy alignment */
-      p7_OptimalAccuracy(om, ox2, ox1, &oasc);      /* <ox1> is now overwritten with OA scores              */
+      if ((status = p7_OptimalAccuracy(om, ox2, ox1, &oasc))    != eslOK) goto ERROR;  /* <ox1> is now overwritten with OA scores              */
       p7_trace_Reuse(ddef->tr);
-      p7_OATrace        (om, ox2, ox1, ddef->tr);   /* <tr>'s seq coords are offset by i-1, rel to orig dsq */
+      if ((status = p7_OATrace        (om, ox2, ox1, ddef->tr)) != eslOK) goto ERROR;  /* <tr>'s seq coords are offset by i-1, rel to orig dsq */
 
       /* re-hack the trace's sq coords to be correct w.r.t. original dsq */
        for (z = 0; z < ddef->tr->N; z++)
@@ -920,7 +922,7 @@ rescore_isolated_domain(P7_DOMAINDEF *ddef, P7_OPROFILE *om, const ESL_SQ *sq, c
 
        /* store the results in it, first destroying the old alidisplay object */
        p7_alidisplay_Destroy(dom->ad);
-       dom->ad            = p7_alidisplay_Create(ddef->tr, 0, om, sq, NULL);
+       if ((dom->ad = p7_alidisplay_Create(ddef->tr, 0, om, sq, NULL)) == NULL) { status = eslEMEM; goto ERROR; }
     }
 
     /* Estimate bias correction, by computing what the score would've been without
@@ -930,7 +932,7 @@ rescore_isolated_domain(P7_DOMAINDEF *ddef, P7_OPROFILE *om, const ESL_SQ *sq, c
     if (scores_arr!=NULL) { //revert bg and om back to original,
                             //and while I'm at it, capture what the default parameterized score would have been, for "null2"
       reparameterize_model (bg, om, NULL, 0, 0, fwd_emissions_arr, bg_tmp->f, scores_arr);
-      p7_Forward (sq->dsq + i-1, Ld, om,      ox1, &domcorrection);
+      if ((status = p7_Forward (sq->dsq + i-1, Ld, om,      ox1, &domcorrection)) != eslOK) goto ERROR;
     }
 
     p7_oprofile_ReconfigRestLength(om, orig_L);
@@ -981,6 +983,7 @@ rescore_isolated_domain(P7_DOMAINDEF *ddef, P7_OPROFILE *om, const ESL_SQ *sq, c
   return eslOK;
 
  ERROR:
+  if (dom != NULL) { p7_alidisplay_Destroy(dom->ad); dom->ad = NULL; }   /* <dom> isn't counted in <ddef->ndom> yet */
   p7_trace_Reuse(ddef->tr);
   return status;
 }
