@@ -466,6 +466,8 @@ p7_bg_SetFilter(P7_BG *bg, int M, const float *compo)
  *            The filter null model has no length distribution of its
  *            own; the same geometric length distribution (controlled
  *            by <bg->p1>) that the null1 model uses is imposed.
+ *
+ * Throws:    <eslEMEM> on allocation failure, and <*ret_sc> is 0.
  */
 int
 p7_bg_FilterScore(P7_BG *bg, const ESL_DSQ *dsq, int L, float *ret_sc)
@@ -473,6 +475,7 @@ p7_bg_FilterScore(P7_BG *bg, const ESL_DSQ *dsq, int L, float *ret_sc)
   ESL_HMX *hmx = esl_hmx_Create(L, bg->fhmm->M); /* optimization target: this can be a 2-row matrix, and it can be stored in <bg>. */
   float nullsc;		                  	 /* (or it could be passed in as an arg, but for sure it shouldn't be alloc'ed here */
   
+  if (hmx == NULL) { *ret_sc = 0.; return eslEMEM; }
   esl_hmm_Forward(dsq, L, bg->fhmm, hmx, &nullsc);
 
   /* impose the length distribution */

@@ -728,7 +728,7 @@ p7_Pipeline(P7_PIPELINE *pli, P7_OPROFILE *om, P7_BG *bg, const ESL_SQ *sq, cons
   /* biased composition HMM filtering */
   if (pli->do_biasfilter)
     {
-      p7_bg_FilterScore(bg, sq->dsq, sq->n, &filtersc);
+      if ((status = p7_bg_FilterScore(bg, sq->dsq, sq->n, &filtersc)) != eslOK) return status;
       seq_score = (usc - filtersc) / eslCONST_LOG2;
       P = esl_gumbel_surv(seq_score,  om->evparam[p7_MMU],  om->evparam[p7_MLAMBDA]);
       if (P > pli->F1) return eslOK;
@@ -1093,7 +1093,7 @@ p7_pli_postViterbi_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_BG *bg, P7_T
   p7_bg_NullOne  (bg, subseq, window_len, &nullsc);
   if (pli->do_biasfilter)
   {
-    p7_bg_FilterScore(bg, subseq, window_len, &bias_filtersc);
+    if ((status = p7_bg_FilterScore(bg, subseq, window_len, &bias_filtersc)) != eslOK) goto ERROR;
     bias_filtersc -= nullsc;  //remove nullsc, so bias scaling can be done, then add it back on later
   } else {
     bias_filtersc = 0;
@@ -1345,6 +1345,7 @@ p7_pli_postSSV_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_BG *bg, P7_TOPHI
   uint32_t new_len;
 
   int   loc_window_len;  //used to re-parameterize to shorter target windows
+  int   status;
 
   int max_window_len      = 80000;
   int overlap_len         = ESL_MIN(40000, om->max_length); // Won't allow more than 40K overlap - that's an absurdly long MAXL.
@@ -1355,7 +1356,7 @@ p7_pli_postSSV_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_BG *bg, P7_TOPHI
   //initial bias filter, based on the input window_len
   if (pli->do_biasfilter) {
       p7_bg_SetLength(bg, window_len);
-      p7_bg_FilterScore(bg, subseq, window_len, &bias_filtersc);
+      if ((status = p7_bg_FilterScore(bg, subseq, window_len, &bias_filtersc)) != eslOK) return status;
       bias_filtersc -= nullsc; // doing this because I'll be modifying the bias part of filtersc based on length, then adding nullsc back in.
       filtersc =  nullsc + (bias_filtersc * (float)(( F1_L>window_len ? 1.0 : (float)F1_L/window_len)));
       seq_score = (usc - filtersc) / eslCONST_LOG2;
@@ -1416,12 +1417,13 @@ p7_pli_postSSV_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_BG *bg, P7_TOPHI
     if (i>0)
       pli->pos_past_vit -= ESL_MAX(0,  vit_windowlist->windows[i-1].n + vit_windowlist->windows[i-1].length - vit_windowlist->windows[i].n );
 
-    p7_pli_postViterbi_LongTarget(pli, om, bg, hitlist, data, seqidx,
+    status = p7_pli_postViterbi_LongTarget(pli, om, bg, hitlist, data, seqidx,
         window_start+vit_windowlist->windows[i].n-1, vit_windowlist->windows[i].length,
         subseq + vit_windowlist->windows[i].n - 1,
         seq_start, seq_name, seq_source, seq_acc, seq_desc, seq_len, complementarity, &overlap,
         pli_tmp
     );
+    if (status != eslOK) return status;
     if (overlap == -1 && i<vit_windowlist->count-1) {
       overlap = ESL_MAX(0,  vit_windowlist->windows[i].n + vit_windowlist->windows[i].length - vit_windowlist->windows[i+1].n );
     } else {
@@ -1639,7 +1641,7 @@ p7_Pipeline_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_SCOREDATA *data,
       p7_bg_SetLength(bg, window->length);
       p7_bg_NullOne  (bg, subseq, window->length, &nullsc);
 
-      p7_bg_FilterScore(bg, subseq, window->length, &bias_filtersc);
+      if ((status = p7_bg_FilterScore(bg, subseq, window->length, &bias_filtersc)) != eslOK) goto ERROR;
       // Compute standard MSV to ensure that bias doesn't overcome SSV score when MSV
       // would have survived it
       p7_oprofile_ReconfigMSVLength(om, window->length);
