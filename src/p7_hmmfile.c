@@ -2706,6 +2706,382 @@ utest_bad_M(char *tmpfile, P7_HMM *hmm)
   return eslOK;
 }
 
+/* line_start()
+ * miint: the start of line <n> (from 0) of <s>, or NULL if <s> has no
+ * such line.
+ */
+static const char *
+line_start(const char *s, int n)
+{
+  const char *p = s;
+
+  while (n-- > 0)
+    if ((p = strchr(p, '\n')) == NULL) return NULL; else p++;
+  return (*p == '\0' ? NULL : p);
+}
+
+/* find_line()
+ * miint: the index (from 0) of the first line of <s> whose first words
+ * are <words> ("COMPO", "STATS LOCAL MSV", "2"), however they are
+ * spaced. Fatal if there is none.
+ */
+static int
+find_line(const char *s, const char *words)
+{
+  size_t      wlen = strlen(words);
+  const char *p    = s;
+  char        line[256];
+  int         n, i;
+
+  for (n = 0; *p != '\0'; n++)
+    {
+      for (i = 0; *p != '\0' && *p != '\n'; p++)
+        {
+          if (*p == ' ' || *p == '\t') { if (i > 0 && line[i-1] != ' ' && i < 255) line[i++] = ' '; }
+          else if (i < 255)              line[i++] = *p;
+        }
+      line[i] = '\0';
+      if (strncmp(line, words, wlen) == 0 && (line[wlen] == ' ' || line[wlen] == '\0')) return n;
+      if (*p == '\n') p++;
+    }
+  esl_fatal("find_line(): no line starts with \"%s\"", words);
+  return -1;
+}
+
+/* replace_word()
+ * miint: a copy of <s> with word <w> (from 0) of line <n> (from 0)
+ * replaced by <word>. Caller frees.
+ */
+static char *
+replace_word(const char *s, int n, int w, const char *word)
+{
+  const char *b = line_start(s, n);
+  const char *e = NULL;
+  char       *buf = NULL;
+
+  if (b == NULL) esl_fatal("replace_word(): no line %d", n);
+  for (;;)
+    {
+      while (*b == ' ' || *b == '\t') b++;
+      if (*b == '\n' || *b == '\0') esl_fatal("replace_word(): line %d has no word %d", n, w);
+      for (e = b; *e != '\0' && *e != ' ' && *e != '\t' && *e != '\n'; e++) ;
+      if (w-- == 0) break;
+      b = e;
+    }
+  if (esl_sprintf(&buf, "%.*s%s%s", (int) (b-s), s, word, e) != eslOK) esl_fatal("replace_word() failed");
+  return buf;
+}
+
+/* read_first()
+ * miint: reads the first model of the text <s>. Returns
+ * p7_hmmfile_Read()'s status, its model in <*ret_hmm> and alphabet in
+ * <*ret_abc> (either may be NULL; the caller frees them), and copies
+ * the parser's message into <errbuf> (eslERRBUFSIZE).
+ */
+static int
+read_first(const char *s, ESL_ALPHABET **ret_abc, P7_HMM **ret_hmm, char *errbuf)
+{
+  P7_HMMFILE *hfp = NULL;
+  int         status;
+
+  *ret_abc = NULL;
+  *ret_hmm = NULL;
+  if (p7_hmmfile_OpenBuffer(s, strlen(s), &hfp) != eslOK) esl_fatal("read_first(): p7_hmmfile_OpenBuffer() failed");
+  status = p7_hmmfile_Read(hfp, ret_abc, ret_hmm);
+  strcpy(errbuf, hfp->errbuf);
+  p7_hmmfile_Close(hfp);
+  return status;
+}
+
+/* expect_bad_number()
+ * miint: <s>, with word <w> of line <n> replaced by <bad>, must come
+ * back from p7_hmmfile_Read() as eslEFORMAT, with no model and a
+ * message holding <want1> and, unless it is NULL, <want2>. A case that
+ * doesn't is printed and counted in <*nfail>, so that one run shows
+ * every failing case.
+ */
+static void
+expect_bad_number(const char *test, const char *s, int n, int w, const char *bad,
+                  const char *want1, const char *want2, int *nfail)
+{
+  char         *buf = replace_word(s, n, w, bad);
+  ESL_ALPHABET *abc = NULL;
+  P7_HMM       *hmm = NULL;
+  char          errbuf[eslERRBUFSIZE];
+  int           status;
+
+  status = read_first(buf, &abc, &hmm, errbuf);
+  if (status != eslEFORMAT || hmm != NULL || strstr(errbuf, want1) == NULL || (want2 != NULL && strstr(errbuf, want2) == NULL))
+    {
+      fprintf(stderr, "FAIL %s: line %d word %d -> \"%s\": status %d, %s, message \"%s\"; wanted eslEFORMAT naming \"%s\"%s%s%s\n",
+              test, n, w, bad, status, hmm ? "a model" : "no model", errbuf,
+              want1, want2 ? " and \"" : "", want2 ? want2 : "", want2 ? "\"" : "");
+      (*nfail)++;
+    }
+  p7_hmm_Destroy(hmm);
+  esl_alphabet_Destroy(abc);
+  free(buf);
+}
+
+/* utest_bad_number()
+ * miint: in a HMMER3 profile, a cutoff, a STATS value or a probability
+ * that isn't a finite number must come back as eslEFORMAT, with a
+ * message naming the field, and the node on a node line. The parser
+ * read each with atof(), unchecked: "xx" read as 0 (on a node line, a
+ * score of 0, so a probability of 1), "1.5x" as 1.5, and "nan" and
+ * "inf" as NaN and infinity. miint searches with the models it reads,
+ * so a corrupt number would score silently.
+ * What must still read: a cutoff line whose last value ends in ';', as
+ * Pfam writes it; '*' (probability 0) on a node line; a number in
+ * exponent form.
+ * <format> is -1 (the current format) or p7_HMMFILE_3a, whose STATS
+ * lines differ. Returns eslFAIL, after printing each failing case, so
+ * that main() runs every test before it fails.
+ */
+static int
+utest_bad_number(ESL_RANDOMNESS *r, ESL_ALPHABET *abc, int format)
+{
+  char          msg[]  = "bad number unit test failed";
+  char         *bad[]  = { "xx", "nan", "inf", "-inf", "1.5x" };
+  int           nbad   = sizeof(bad) / sizeof(bad[0]);
+  int           one    = (abc->type == eslDNA || abc->type == eslRNA);  /* one value on a cutoff line */
+  int           K      = abc->K;
+  int           M      = 5;
+  struct { const char *words; int w; const char *want; } hdr[] = {
+    { "GA",                  1, "GA"    },
+    { "TC",                  1, "TC"    },
+    { "NC",                  1, "NC"    },
+    { "COMPO",               1, "COMPO" },
+    { "STATS LOCAL MSV",     3, "STATS" },
+    { "STATS LOCAL MSV",     4, "STATS" },
+    { "STATS LOCAL VITERBI", 3, "STATS" },
+    { "STATS LOCAL FORWARD", 4, "STATS" },
+  };
+  struct { const char *words; int w; const char *want; } hdr3a[] = {
+    { "GA",                  1, "GA"    },
+    { "COMPO",               1, "COMPO" },
+    { "STATS LOCAL VLAMBDA", 3, "STATS" },
+    { "STATS LOCAL VMU",     3, "STATS" },
+    { "STATS LOCAL FTAU",    3, "STATS" },
+  };
+  int           nhdr   = (format == p7_HMMFILE_3a ? sizeof(hdr3a) : sizeof(hdr)) / sizeof(hdr[0]);
+  P7_HMM       *hmm    = NULL;
+  P7_HMM       *new    = NULL;
+  ESL_ALPHABET *newabc = NULL;
+  char         *s      = NULL;
+  char         *buf    = NULL;
+  char          errbuf[eslERRBUFSIZE];
+  char          node2[] = "node 2", nodeM[] = "node 5";
+  int           nfail  = 0;
+  int           compo, n2, nM, i, j;
+
+  if (p7_hmm_Sample(r, M, abc, &hmm)            != eslOK) esl_fatal(msg);
+  hmm->cutoff[p7_GA1] = 25.0; hmm->cutoff[p7_GA2] = 24.0; hmm->flags |= p7H_GA;
+  hmm->cutoff[p7_TC1] = 26.0; hmm->cutoff[p7_TC2] = 25.0; hmm->flags |= p7H_TC;
+  hmm->cutoff[p7_NC1] = 23.0; hmm->cutoff[p7_NC2] = 22.0; hmm->flags |= p7H_NC;
+  hmm->evparam[p7_MMU]  = -8.5; hmm->evparam[p7_MLAMBDA] = 0.7;
+  hmm->evparam[p7_VMU]  = -9.0; hmm->evparam[p7_VLAMBDA] = 0.7;
+  hmm->evparam[p7_FTAU] = -3.5; hmm->evparam[p7_FLAMBDA] = 0.7;
+  hmm->flags |= p7H_STATS;
+  if (p7_hmm_SetComposition(hmm)                != eslOK) esl_fatal(msg);
+  if (p7_hmmfile_WriteToString(&s, format, hmm) != eslOK) esl_fatal(msg);
+
+  compo = find_line(s, "COMPO");      /* node 0: its insert line, then its transition line */
+  n2    = find_line(s, "2");          /* node 2: match, insert, transition lines */
+  nM    = find_line(s, "5");          /* node M */
+
+  /* Controls, which must read: the profile as written; Pfam's ';' after a cutoff line's last value;
+   * '*' and an exponent on a node line. */
+  if (read_first(s, &newabc, &new, errbuf) != eslOK)                    esl_fatal("%s: unmodified profile didn't read: %s", msg, errbuf);
+  if (! (new->flags & p7H_GA) || ! (new->flags & p7H_STATS) || ! (new->flags & p7H_COMPO)) esl_fatal("%s: a field didn't read", msg);
+  p7_hmm_Destroy(new); esl_alphabet_Destroy(newabc);
+
+  buf = replace_word(s, find_line(s, "GA"), one ? 1 : 2, one ? "25.00;" : "24.00;");
+  if (read_first(buf, &newabc, &new, errbuf) != eslOK)                  esl_fatal("%s: a cutoff ending in ';' didn't read: %s", msg, errbuf);
+  if (new->cutoff[one ? p7_GA1 : p7_GA2] != (one ? 25.0 : 24.0))        esl_fatal("%s: a cutoff ending in ';' read as %f", msg, new->cutoff[one ? p7_GA1 : p7_GA2]);
+  p7_hmm_Destroy(new); esl_alphabet_Destroy(newabc); free(buf);
+
+  buf = replace_word(s, n2, 1, "*");
+  if (read_first(buf, &newabc, &new, errbuf) != eslOK)                  esl_fatal("%s: '*' on a match line didn't read: %s", msg, errbuf);
+  if (new->mat[2][0] != 0.0)                                            esl_fatal("%s: '*' on a match line read as %f", msg, new->mat[2][0]);
+  p7_hmm_Destroy(new); esl_alphabet_Destroy(newabc); free(buf);
+
+  buf = replace_word(s, n2, 1, "1e1");
+  if (read_first(buf, &newabc, &new, errbuf) != eslOK)                  esl_fatal("%s: an exponent on a match line didn't read: %s", msg, errbuf);
+  if (esl_FCompare(new->mat[2][0], expf(-10.0), 1e-5, 0.0) != eslOK)    esl_fatal("%s: 1e1 on a match line read as %g", msg, new->mat[2][0]);
+  p7_hmm_Destroy(new); esl_alphabet_Destroy(newabc); free(buf);
+
+  /* Header lines: a bad value, or '*', which HMMER never writes there. */
+  for (i = 0; i < nhdr; i++)
+    {
+      const char *words = (format == p7_HMMFILE_3a ? hdr3a[i].words : hdr[i].words);
+      int         w     = (format == p7_HMMFILE_3a ? hdr3a[i].w     : hdr[i].w);
+      const char *want  = (format == p7_HMMFILE_3a ? hdr3a[i].want  : hdr[i].want);
+      for (j = 0; j < nbad; j++) expect_bad_number(msg, s, find_line(s, words), w, bad[j], want, NULL, &nfail);
+      if (strcmp(want, "COMPO") != 0) expect_bad_number(msg, s, find_line(s, words), w, "*", want, NULL, &nfail);
+    }
+  if (! one) for (j = 0; j < nbad; j++) expect_bad_number(msg, s, find_line(s, "GA"), 2, bad[j], "GA", NULL, &nfail);
+  for (j = 0; j < nbad; j++) expect_bad_number(msg, s, compo, K, bad[j], "COMPO", NULL, &nfail);
+
+  /* Node lines: node 0's insert and transition lines, node 2's three lines, node M's match line. */
+  for (j = 0; j < nbad; j++)
+    {
+      expect_bad_number(msg, s, compo+1, 0,   bad[j], "insert emission", "node 0", &nfail);
+      expect_bad_number(msg, s, compo+1, K-1, bad[j], "insert emission", "node 0", &nfail);
+      expect_bad_number(msg, s, compo+2, 0,   bad[j], "transition",      "node 0", &nfail);
+      expect_bad_number(msg, s, compo+2, 4,   bad[j], "transition",      "node 0", &nfail);
+      expect_bad_number(msg, s, n2,      1,   bad[j], "match emission",  node2,    &nfail);
+      expect_bad_number(msg, s, n2,      K,   bad[j], "match emission",  node2,    &nfail);
+      expect_bad_number(msg, s, n2+1,    0,   bad[j], "insert emission", node2,    &nfail);
+      expect_bad_number(msg, s, n2+2,    0,   bad[j], "transition",      node2,    &nfail);
+      expect_bad_number(msg, s, n2+2,    6,   bad[j], "transition",      node2,    &nfail);
+      expect_bad_number(msg, s, nM,      1,   bad[j], "match emission",  nodeM,    &nfail);
+    }
+
+  if (nfail > 0) fprintf(stderr, "%s: %d case(s) read; see above\n", msg, nfail);
+  free(s);
+  p7_hmm_Destroy(hmm);
+  return (nfail > 0 ? eslFAIL : eslOK);
+}
+
+/* utest_bad_h2_number()
+ * miint: the same for a HMMER2.0 profile. Its cutoffs are read with
+ * atof(), and its scores (NULE, the begin line, match emissions,
+ * transitions) with atoi(), in h2ascii2prob(): "xx", "nan" and "inf"
+ * read as a score of 0, and "12.5" and "5x" as 12 and 5. A score must
+ * be an integer or '*'. The insert emission lines are not checked:
+ * HMMER replaces those scores with the background, unread.
+ */
+static int
+utest_bad_h2_number(ESL_RANDOMNESS *r, ESL_ALPHABET *abc, char *tmpfile)
+{
+  char          msg[]   = "bad HMMER2 number unit test failed";
+  char         *badf[]  = { "xx", "nan", "inf", "-inf", "1.5x", "*" };
+  char         *badi[]  = { "xx", "nan", "inf", "12.5", "5x" };
+  int           nbadf   = sizeof(badf) / sizeof(badf[0]);
+  int           nbadi   = sizeof(badi) / sizeof(badi[0]);
+  int           K       = abc->K;
+  int           M       = 5;
+  P7_HMM       *hmm     = NULL;
+  P7_HMM       *new     = NULL;
+  ESL_ALPHABET *newabc  = NULL;
+  FILE         *fp      = NULL;
+  char         *s       = NULL;
+  char         *buf     = NULL;
+  char          errbuf[eslERRBUFSIZE];
+  char          node2[] = "node 2", nodeM[] = "node 5";
+  int           nfail   = 0;
+  int           begin, n2, nM, j, status;
+  long          n;
+
+  if (p7_hmm_Sample(r, M, abc, &hmm)   != eslOK) esl_fatal(msg);
+  hmm->cutoff[p7_GA1] = 25.0; hmm->cutoff[p7_GA2] = 24.0; hmm->flags |= p7H_GA;
+  hmm->cutoff[p7_TC1] = 26.0; hmm->cutoff[p7_TC2] = 25.0; hmm->flags |= p7H_TC;
+  hmm->cutoff[p7_NC1] = 23.0; hmm->cutoff[p7_NC2] = 22.0; hmm->flags |= p7H_NC;
+  if ((fp = fopen(tmpfile, "w"))       == NULL)  esl_fatal(msg);
+  if (p7_h2io_WriteASCII(fp, hmm)      != eslOK) esl_fatal(msg);
+  fclose(fp);
+  if ((fp = fopen(tmpfile, "r"))       == NULL)  esl_fatal(msg);
+  if (fseek(fp, 0, SEEK_END) != 0 || (n = ftell(fp)) <= 0) esl_fatal(msg);
+  rewind(fp);
+  ESL_ALLOC(s, n+1);
+  if (fread(s, 1, n, fp)               != n)     esl_fatal(msg);
+  s[n] = '\0';
+  fclose(fp);
+
+  begin = find_line(s, "m->m") + 1;   /* B->M1, B->I1, B->D1 */
+  n2    = find_line(s, "2");          /* node 2: match, insert, transition lines */
+  nM    = find_line(s, "5");          /* node M; its transition line isn't read */
+
+  /* Controls, which must read: the profile as written; '*' on a match line. */
+  if (read_first(s, &newabc, &new, errbuf) != eslOK)       esl_fatal("%s: unmodified HMMER2 profile didn't read: %s", msg, errbuf);
+  p7_hmm_Destroy(new); esl_alphabet_Destroy(newabc);
+  buf = replace_word(s, n2, 1, "*");
+  if (read_first(buf, &newabc, &new, errbuf) != eslOK)     esl_fatal("%s: '*' on a HMMER2 match line didn't read: %s", msg, errbuf);
+  if (new->mat[2][0] != 0.0)                               esl_fatal("%s: '*' on a HMMER2 match line read as %f", msg, new->mat[2][0]);
+  p7_hmm_Destroy(new); esl_alphabet_Destroy(newabc); free(buf);
+
+  for (j = 0; j < nbadf; j++)
+    {
+      expect_bad_number(msg, s, find_line(s, "GA"), 1, badf[j], "GA", NULL, &nfail);
+      expect_bad_number(msg, s, find_line(s, "GA"), 2, badf[j], "GA", NULL, &nfail);
+      expect_bad_number(msg, s, find_line(s, "TC"), 1, badf[j], "TC", NULL, &nfail);
+      expect_bad_number(msg, s, find_line(s, "NC"), 2, badf[j], "NC", NULL, &nfail);
+    }
+  for (j = 0; j < nbadi; j++)
+    {
+      expect_bad_number(msg, s, find_line(s, "NULE"), 1, badi[j], "NULE",           NULL,     &nfail);
+      expect_bad_number(msg, s, find_line(s, "NULE"), K, badi[j], "NULE",           NULL,     &nfail);
+      expect_bad_number(msg, s, begin,                0, badi[j], "transition",     "node 0", &nfail);
+      expect_bad_number(msg, s, begin,                2, badi[j], "transition",     "node 0", &nfail);
+      expect_bad_number(msg, s, n2,                   1, badi[j], "match emission", node2,    &nfail);
+      expect_bad_number(msg, s, n2,                   K, badi[j], "match emission", node2,    &nfail);
+      expect_bad_number(msg, s, n2+2,                 1, badi[j], "transition",     node2,    &nfail);  /* word 0 is CS */
+      expect_bad_number(msg, s, nM,                   1, badi[j], "match emission", nodeM,    &nfail);
+    }
+
+  if (nfail > 0) fprintf(stderr, "%s: %d case(s) read; see above\n", msg, nfail);
+  free(s);
+  p7_hmm_Destroy(hmm);
+  return (nfail > 0 ? eslFAIL : eslOK);
+
+ ERROR:
+  esl_fatal(msg);
+  return status;
+}
+
+/* utest_dice_alphabet()
+ * miint: a model whose ALPH line says dice must read back with a dice
+ * alphabet. Easel's create_dice() set the alphabet's type to eslCOINS,
+ * so a dice model read as coins, and the second dice model of a file
+ * then failed the check that its alphabet matches the first's. The two
+ * models are read from <tmpfile>: a buffer handle can't read a second
+ * model (ftello() on its NULL FILE *; see miint/README.md).
+ */
+static int
+utest_dice_alphabet(ESL_RANDOMNESS *r, char *tmpfile)
+{
+  char          msg[]  = "dice alphabet unit test failed";
+  ESL_ALPHABET *abc    = NULL;
+  ESL_ALPHABET *newabc = NULL;
+  P7_HMMFILE   *hfp    = NULL;
+  P7_HMM       *hmm    = NULL;
+  P7_HMM       *new    = NULL;
+  char         *s      = NULL;
+  char         *dice   = NULL;
+  char         *two    = NULL;
+  FILE         *fp     = NULL;
+  char          errbuf[eslERRBUFSIZE];
+  int           nfail  = 0;
+  int           status;
+
+  if ((abc = esl_alphabet_Create(eslDICE))     == NULL)  esl_fatal(msg);
+  if (p7_hmm_Sample(r, 5, abc, &hmm)           != eslOK) esl_fatal(msg);
+  if (p7_hmmfile_WriteToString(&s, -1, hmm)    != eslOK) esl_fatal(msg);
+  dice = replace_header_line(s, "ALPH", "ALPH  dice");
+  if (esl_sprintf(&two, "%s%s", dice, dice)    != eslOK) esl_fatal(msg);
+
+  if ((fp = fopen(tmpfile, "w")) == NULL || fputs(two, fp) < 0) esl_fatal(msg);
+  fclose(fp);
+  if (p7_hmmfile_Open(tmpfile, NULL, &hfp, errbuf) != eslOK)   esl_fatal("%s: %s", msg, errbuf);
+  if ((status = p7_hmmfile_Read(hfp, &newabc, &new)) != eslOK) esl_fatal("%s: the first dice model didn't read: %s", msg, hfp->errbuf);
+  if (newabc->type != eslDICE) { fprintf(stderr, "FAIL %s: a dice model read as %s\n", msg, esl_abc_DecodeType(newabc->type)); nfail++; }
+  p7_hmm_Destroy(new);
+  new = NULL;
+  if ((status = p7_hmmfile_Read(hfp, &newabc, &new)) != eslOK) { fprintf(stderr, "FAIL %s: the second dice model didn't read: status %d, %s\n", msg, status, hfp->errbuf); nfail++; }
+  p7_hmm_Destroy(new);
+  if (nfail > 0) fprintf(stderr, "%s: %d case(s) failed; see above\n", msg, nfail);
+
+  p7_hmmfile_Close(hfp);
+  esl_alphabet_Destroy(newabc);
+  free(two);
+  free(dice);
+  free(s);
+  p7_hmm_Destroy(hmm);
+  esl_alphabet_Destroy(abc);
+  return (nfail > 0 ? eslFAIL : eslOK);
+}
+
 #endif /*p7HMMFILE_TESTDRIVE*/
 /*-------------------- end, unit tests --------------------------*/
 
@@ -2737,6 +3113,7 @@ main(int argc, char **argv)
   FILE         *fp     = NULL;
   char tmpfile[32]     = "tmp-hmmerXXXXXX";
   int           M      = 20;
+  int           nfail  = 0;   /* miint: tests that report rather than exit */
   
   if ((aa_abc = esl_alphabet_Create(eslAMINO)) == NULL)  esl_fatal("failed to create amino alphabet");
   if ((nt_abc = esl_alphabet_Create(eslDNA))   == NULL)  esl_fatal("failed to create DNA alphabet");
@@ -2753,6 +3130,15 @@ main(int argc, char **argv)
   utest_cutoff_before_alph(r, nt_abc);
   utest_mm_before_3f(r, aa_abc);
   utest_mm_before_3f(r, nt_abc);
+
+  /* miint: numbers that aren't numbers; a dice model. Each prints its failing cases;
+   * the run fails at the end. */
+  if (utest_bad_number   (r, aa_abc, -1)            != eslOK) nfail++;
+  if (utest_bad_number   (r, nt_abc, -1)            != eslOK) nfail++;
+  if (utest_bad_number   (r, aa_abc, p7_HMMFILE_3a) != eslOK) nfail++;
+  if (utest_bad_h2_number(r, aa_abc, tmpfile)       != eslOK) nfail++;
+  if (utest_bad_h2_number(r, nt_abc, tmpfile)       != eslOK) nfail++;
+  if (utest_dice_alphabet(r, tmpfile)               != eslOK) nfail++;
 
   /* Protein HMMs */
   p7_hmm_Sample(r, M, aa_abc, &hmm);
@@ -2772,6 +3158,7 @@ main(int argc, char **argv)
   esl_alphabet_Destroy(nt_abc);
   esl_randomness_Destroy(r);
   remove(tmpfile);
+  if (nfail > 0) esl_fatal("p7_hmmfile unit tests: %d failed", nfail);
   exit(0);
 }
 #endif /*p7HMMFILE_TESTDRIVE*/
