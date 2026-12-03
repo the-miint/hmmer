@@ -436,9 +436,9 @@ p7_domaindef_ByPosteriorHeuristics(const ESL_SQ *sq, const ESL_SQ *ntsq, P7_OPRO
              * works
              */
             p7_oprofile_ReconfigMultihit(om, saveL);
-            p7_Forward(sq->dsq+i-1, j-i+1, om, fwd, NULL);
+            if ((status = p7_Forward(sq->dsq+i-1, j-i+1, om, fwd, NULL)) != eslOK) goto ERROR;
 
-            region_trace_ensemble(ddef, om, sq->dsq, i, j, fwd, bck, &nc);
+            if ((status = region_trace_ensemble(ddef, om, sq->dsq, i, j, fwd, bck, &nc)) != eslOK) goto ERROR;
             p7_oprofile_ReconfigUnihit(om, saveL);
             /* ddef->n2sc is now set on i..j by the traceback-dependent method */
 
@@ -609,6 +609,7 @@ region_trace_ensemble(P7_DOMAINDEF *ddef, const P7_OPROFILE *om, const ESL_DSQ *
   int    nc;
   int    pos;
   float  null2[p7_MAXCODE];
+  int    status;
 
   esl_vec_FSet(ddef->n2sc+ireg, Lr, 0.0); /* zero the null2 scores in region */
 
@@ -621,13 +622,13 @@ region_trace_ensemble(P7_DOMAINDEF *ddef, const P7_OPROFILE *om, const ESL_DSQ *
   /* Collect an ensemble of sampled traces; calculate null2 odds ratios from these */
   for (t = 0; t < ddef->nsamples; t++)
     {
-      p7_StochasticTrace(ddef->r, dsq+ireg-1, Lr, om, fwd, ddef->tr);
-      p7_trace_Index(ddef->tr);
+      if ((status = p7_StochasticTrace(ddef->r, dsq+ireg-1, Lr, om, fwd, ddef->tr)) != eslOK) goto ERROR;
+      if ((status = p7_trace_Index(ddef->tr))                                       != eslOK) goto ERROR;
 
       pos = 1;
       for (d = 0; d < ddef->tr->ndom; d++)
 	{
-	  p7_spensemble_Add(ddef->sp, t, ddef->tr->sqfrom[d]+ireg-1, ddef->tr->sqto[d]+ireg-1, ddef->tr->hmmfrom[d], ddef->tr->hmmto[d]);
+	  if ((status = p7_spensemble_Add(ddef->sp, t, ddef->tr->sqfrom[d]+ireg-1, ddef->tr->sqto[d]+ireg-1, ddef->tr->hmmfrom[d], ddef->tr->hmmto[d])) != eslOK) goto ERROR;
 
 	  p7_Null2_ByTrace(om, ddef->tr, ddef->tr->tfrom[d], ddef->tr->tto[d], wrk, null2);
 	  
@@ -648,7 +649,7 @@ region_trace_ensemble(P7_DOMAINDEF *ddef, const P7_OPROFILE *om, const ESL_DSQ *
     ddef->n2sc[pos] = logf(ddef->n2sc[pos] / (float) ddef->nsamples);
 
   /* Cluster the ensemble of traces to break region into envelopes. */
-  p7_spensemble_Cluster(ddef->sp, ddef->min_overlap, ddef->of_smaller, ddef->max_diagdiff, ddef->min_posterior, ddef->min_endpointp, &nc);
+  if ((status = p7_spensemble_Cluster(ddef->sp, ddef->min_overlap, ddef->of_smaller, ddef->max_diagdiff, ddef->min_posterior, ddef->min_endpointp, &nc)) != eslOK) goto ERROR;
 
   /* A little hacky now. Remove "dominated" domains relative to seq coords. */
   for (d = 0; d < nc; d++) 
@@ -681,6 +682,10 @@ region_trace_ensemble(P7_DOMAINDEF *ddef, const P7_OPROFILE *om, const ESL_DSQ *
   ddef->sp->nc = d;
   *ret_nc = d;
   return eslOK;
+
+ ERROR:
+  *ret_nc = 0;
+  return status;
 }
 
 
