@@ -1177,6 +1177,8 @@ enum p7_pipemodes_e { p7_SEARCH_SEQS = 0, p7_SCAN_MODELS = 1 };
 enum p7_zsetby_e    { p7_ZSETBY_NTARGETS = 0, p7_ZSETBY_OPTION = 1, p7_ZSETBY_FILEINFO = 2 };
 enum p7_complementarity_e { p7_NOCOMPLEMENT    = 0, p7_COMPLEMENT   = 1 };
 
+struct p7_pipeline_longtarget_objs_s;   /* miint: p7_pipeline.c's scratch for p7_Pipeline_LongTarget() */
+
 typedef struct p7_pipeline_s {
   /* Dynamic programming matrices                                           */
   P7_OMX     *oxf;		/* one-row Forward matrix, accel pipe       */
@@ -1250,6 +1252,7 @@ typedef struct p7_pipeline_s {
   int           show_alignments;/* TRUE to output alignments (default)      */
 
   P7_HMMFILE   *hfp;		/* COPY of open HMM database (if scan mode) */
+  struct p7_pipeline_longtarget_objs_s *lt_objs; /* miint: p7_Pipeline_LongTarget()'s scratch, kept across calls; NULL until the first */
   char          errbuf[eslERRBUFSIZE];
 } P7_PIPELINE;
 
