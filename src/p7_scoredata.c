@@ -58,7 +58,7 @@ scoredata_GetSSVScoreArrays(P7_OPROFILE *om, P7_PROFILE *gm, P7_SCOREDATA *data 
   int i, j, status;
 
   //gather values from gm->rsc into a succinct 2D array
-  float   *max_scores;
+  float   *max_scores = NULL;
   float sc_fwd, sc_rev;
   int K = om->abc->Kp;
   data->M = om->M;
@@ -85,7 +85,9 @@ scoredata_GetSSVScoreArrays(P7_OPROFILE *om, P7_PROFILE *gm, P7_SCOREDATA *data 
 
     //for each position in the query, what's the highest possible score achieved by extending X positions, for X=1..10
     ESL_ALLOC(data->opt_ext_fwd, (om->M + 1) * sizeof(float*));
+    for (i=0; i<=om->M; i++) data->opt_ext_fwd[i] = NULL;  // miint: so that p7_hmm_ScoreDataDestroy() can free a partial set
     ESL_ALLOC(data->opt_ext_rev, (om->M + 1) * sizeof(float*));
+    for (i=0; i<=om->M; i++) data->opt_ext_rev[i] = NULL;
 
     for (i=1; i<om->M; i++) {
       ESL_ALLOC(data->opt_ext_fwd[i], 10 * sizeof(float));
@@ -112,6 +114,7 @@ scoredata_GetSSVScoreArrays(P7_OPROFILE *om, P7_PROFILE *gm, P7_SCOREDATA *data 
   return eslOK;
 
 ERROR:
+  free(max_scores);
   return eslEMEM;
 }
 
@@ -188,7 +191,7 @@ p7_hmm_ScoreDataCreate(P7_OPROFILE *om, P7_PROFILE *gm )
   data->fwd_scores      = NULL;
   data->fwd_transitions = NULL;
 
-  scoredata_GetSSVScoreArrays(om, gm, data);
+  if ((status = scoredata_GetSSVScoreArrays(om, gm, data)) != eslOK) goto ERROR;
 
   return data;
 
@@ -324,6 +327,7 @@ p7_hmm_ScoreDataComputeRest(P7_OPROFILE *om, P7_SCOREDATA *data )
 
   //2D array, holding all the transition scores/costs
   ESL_ALLOC(data->fwd_transitions, sizeof(float*) * p7O_NTRANS);
+  for (k=0; k<p7O_NTRANS; k++) data->fwd_transitions[k] = NULL;
 
   for (k=0; k<p7O_NTRANS; k++) {
     ESL_ALLOC(data->fwd_transitions[k], sizeof(float) * (om->M+1));
@@ -381,7 +385,20 @@ p7_hmm_ScoreDataComputeRest(P7_OPROFILE *om, P7_SCOREDATA *data )
   return eslOK;
 
   ERROR:
-   p7_hmm_ScoreDataDestroy(data);
+   /* miint: leave <data> as it came, without what this computes, so a
+    * later call can try again. Destroying <data> here freed the caller's
+    * object. */
+   if (data->fwd_transitions != NULL) {
+     for (k=0; k<p7O_NTRANS; k++) free(data->fwd_transitions[k]);
+     free(data->fwd_transitions);
+   }
+   free(data->fwd_scores);
+   free(data->prefix_lengths);
+   free(data->suffix_lengths);
+   data->fwd_scores      = NULL;
+   data->fwd_transitions = NULL;
+   data->prefix_lengths  = NULL;
+   data->suffix_lengths  = NULL;
    return eslEMEM;
 }
 

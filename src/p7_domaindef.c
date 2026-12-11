@@ -836,6 +836,7 @@ rescore_isolated_domain(P7_DOMAINDEF *ddef, P7_OPROFILE *om, const ESL_SQ *sq, c
   int            status;
   int            max_env_extra = 20;
   int            orig_L;
+  int            reparameterized = FALSE;  /* miint: are <bg> and <om> reparameterized to the domain's composition? */
 
 
   if (long_target) {
@@ -849,6 +850,7 @@ rescore_isolated_domain(P7_DOMAINDEF *ddef, P7_OPROFILE *om, const ESL_SQ *sq, c
     // Modify bg and om in-place to avoid having to clone (allocate) a massive
     // number of times when there are many hits
     if ((status = reparameterize_model (bg, om, sq, i, j-i+1, fwd_emissions_arr, bg_tmp->f, scores_arr)) != eslOK) goto ERROR;
+    reparameterized = TRUE;
   }
 
   if ((status = p7_Forward (sq->dsq + i-1, Ld, om,      ox1, &envsc)) != eslOK) goto ERROR;
@@ -856,8 +858,10 @@ rescore_isolated_domain(P7_DOMAINDEF *ddef, P7_OPROFILE *om, const ESL_SQ *sq, c
 
   status = p7_Decoding(om, ox1, ox2, ox2);      /* <ox2> is now overwritten with post probabilities     */
   if (status == eslERANGE) { /* rare: numeric overflow; domain is assumed to be repetitive garbage [J3/119-121] */
-    if (long_target && scores_arr) 
+    if (long_target && scores_arr) {
       reparameterize_model(bg, om, NULL, 0, 0, fwd_emissions_arr, bg_tmp->f, scores_arr); /* revert to original bg model */
+      reparameterized = FALSE;
+    }
     status = eslFAIL;
     goto ERROR;
   }
@@ -903,7 +907,9 @@ rescore_isolated_domain(P7_DOMAINDEF *ddef, P7_OPROFILE *om, const ESL_SQ *sq, c
       if (scores_arr!=NULL) {
         //revert bg and om back to original, then forward to new values
         reparameterize_model (bg, om, NULL, 0, 0, fwd_emissions_arr, bg_tmp->f, scores_arr);
+        reparameterized = FALSE;
         if ((status = reparameterize_model (bg, om, sq, i, Ld, fwd_emissions_arr, bg_tmp->f, scores_arr)) != eslOK) goto ERROR;
+        reparameterized = TRUE;
       }
 
       if ((status = p7_Forward (sq->dsq + i-1, Ld, om,      ox1, &envsc)) != eslOK) goto ERROR;
@@ -912,6 +918,7 @@ rescore_isolated_domain(P7_DOMAINDEF *ddef, P7_OPROFILE *om, const ESL_SQ *sq, c
       status = p7_Decoding(om, ox1, ox2, ox2);      /* <ox2> is now overwritten with post probabilities     */
       if (status == eslERANGE) { /* rare: numeric overflow; domain is assumed to be repetitive garbage [J3/119-121] */
           reparameterize_model(bg, om, NULL, 0, 0, fwd_emissions_arr, bg_tmp->f, scores_arr); /* revert to original bg model */
+          reparameterized = FALSE;
           status = eslFAIL;
           goto ERROR;
       }
@@ -937,6 +944,7 @@ rescore_isolated_domain(P7_DOMAINDEF *ddef, P7_OPROFILE *om, const ESL_SQ *sq, c
     if (scores_arr!=NULL) { //revert bg and om back to original,
                             //and while I'm at it, capture what the default parameterized score would have been, for "null2"
       reparameterize_model (bg, om, NULL, 0, 0, fwd_emissions_arr, bg_tmp->f, scores_arr);
+      reparameterized = FALSE;
       if ((status = p7_Forward (sq->dsq + i-1, Ld, om,      ox1, &domcorrection)) != eslOK) goto ERROR;
     }
 
@@ -989,6 +997,8 @@ rescore_isolated_domain(P7_DOMAINDEF *ddef, P7_OPROFILE *om, const ESL_SQ *sq, c
 
  ERROR:
   if (dom != NULL) { p7_alidisplay_Destroy(dom->ad); dom->ad = NULL; }   /* <dom> isn't counted in <ddef->ndom> yet */
+  if (reparameterized)  /* return <bg> and <om> to the caller as they came */
+    reparameterize_model(bg, om, NULL, 0, 0, fwd_emissions_arr, bg_tmp->f, scores_arr);
   p7_trace_Reuse(ddef->tr);
   return status;
 }

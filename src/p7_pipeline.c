@@ -1126,12 +1126,11 @@ p7_pli_postViterbi_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_BG *bg, P7_T
   if ((status = esl_sq_SetDesc     (pli_tmp->tmpseq, seq_desc))   != eslOK) goto ERROR;
   pli_tmp->tmpseq->L = seq_len;
   pli_tmp->tmpseq->n = window_len;
-  dsq_holder = pli_tmp->tmpseq->dsq; // will point back to the original at the end
-  pli_tmp->tmpseq->dsq = subseq;
-
   /* Now a Backwards parser pass, and hand it to domain definition workflow
    * In this case "domains" will end up being translated as independent "hits" */
-  p7_omx_GrowTo(pli->oxb, om->M, 0, window_len);
+  if ((status = p7_omx_GrowTo(pli->oxb, om->M, 0, window_len)) != eslOK) goto ERROR;
+  dsq_holder = pli_tmp->tmpseq->dsq; // will point back to the original at the end
+  pli_tmp->tmpseq->dsq = subseq;
   p7_BackwardParser(subseq, window_len, om, pli->oxf, pli->oxb, NULL);
 
   //if we're asked to not do null correction, pass a NULL instead of a temp scores variable - domaindef knows what to do
@@ -1169,6 +1168,7 @@ p7_pli_postViterbi_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_BG *bg, P7_T
 
       if (ali_len < 8) {
         p7_alidisplay_Destroy(dom->ad);
+        dom->ad = NULL;  // miint: so that p7_domaindef_Reuse() doesn't free it again after an error return
         continue; // anything less than this is a funny byproduct of the Forward score passing a very low threshold, but no reliable alignment existing that supports it
       }
 
@@ -1212,6 +1212,10 @@ p7_pli_postViterbi_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_BG *bg, P7_T
 
       ESL_ALLOC(hit->dcl, sizeof(P7_DOMAIN) );
       hit->dcl[0] = pli->ddef->dcl[d];
+      // miint: the hit owns the domain's display and scores now. After an error return, the
+      // pipeline's p7_domaindef_Reuse() frees the domains not yet handed over, and only those.
+      pli->ddef->dcl[d].ad             = NULL;
+      pli->ddef->dcl[d].scores_per_pos = NULL;
 
       hit->dcl[0].ad->L = seq_len;
 
@@ -1390,10 +1394,10 @@ p7_pli_postSSV_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_BG *bg, P7_TOPHI
   p7_oprofile_ReconfigRestLength(om, loc_window_len);
 
   /* Second level filter: ViterbiFilter(), multihit with <om> */
-  p7_omx_GrowTo(pli->oxf, om->M, 0, window_len);
+  if ((status = p7_omx_GrowTo(pli->oxf, om->M, 0, window_len)) != eslOK) return status;
 
   //use window_len instead of loc_window_len, because length parameterization is done, just need to loop over subseq
-  p7_ViterbiFilter_longtarget(subseq, window_len, om, pli->oxf, filtersc, pli->F2, vit_windowlist);
+  if ((status = p7_ViterbiFilter_longtarget(subseq, window_len, om, pli->oxf, filtersc, pli->F2, vit_windowlist)) != eslOK) return status;
 
   p7_pli_ExtendAndMergeWindows (om, data, vit_windowlist, 0.5);
 
@@ -1412,7 +1416,7 @@ p7_pli_postSSV_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_BG *bg, P7_TOPHI
            int shift = max_window_len - overlap_len;
            new_n   +=  shift;
            new_len -=  shift;
-           p7_hmmwindow_new(vit_windowlist, 0, new_n, 0, 0, ESL_MIN(max_window_len,new_len), 0.0, p7_NOCOMPLEMENT, new_len );
+           if (p7_hmmwindow_new(vit_windowlist, 0, new_n, 0, 0, ESL_MIN(max_window_len,new_len), 0.0, p7_NOCOMPLEMENT, new_len ) == NULL) return eslEMEM;
          } while (new_len > max_window_len);
       }
   }
@@ -1616,9 +1620,9 @@ p7_Pipeline_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_SCOREDATA *data,
 
   msv_windowlist.windows = NULL;
   vit_windowlist.windows = NULL;
-  p7_hmmwindow_init(&msv_windowlist);
+  if ((status = p7_hmmwindow_init(&msv_windowlist)) != eslOK) goto ERROR;
 
-  p7_omx_GrowTo(pli->oxf, om->M, 0, om->max_length);    /* expand the one-row omx if needed */
+  if ((status = p7_omx_GrowTo(pli->oxf, om->M, 0, om->max_length)) != eslOK) goto ERROR;    /* expand the one-row omx if needed */
 
   /* Set false target length. This is a conservative estimate of the length of window that'll
    * soon be passed on to later phases of the pipeline;  used to recover some bits of the score
@@ -1633,7 +1637,9 @@ p7_Pipeline_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_SCOREDATA *data,
   if (fmf) // using an FM-index
     p7_SSVFM_longlarget(om, 2.0, bg, pli->F1, fmf, fmb, fm_cfg, data, pli->strands, pli->r, &msv_windowlist );   // SRE: ** _longlarget ** ????
   else // compare directly to sequence
-    p7_SSVFilter_longtarget(sq->dsq, sq->n, om, pli->oxf, data, bg, pli->F1, &msv_windowlist);
+    {
+      if ((status = p7_SSVFilter_longtarget(sq->dsq, sq->n, om, pli->oxf, data, bg, pli->F1, &msv_windowlist)) != eslOK) goto ERROR;
+    }
 
 
   /* convert hits to windows, merging neighboring windows
@@ -1652,7 +1658,9 @@ p7_Pipeline_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_SCOREDATA *data,
     p7_oprofile_GetFwdEmissionArray(om, bg, pli_tmp->fwd_emissions_arr);
 
     if (data->prefix_lengths == NULL)  // otherwise, already filled in
-      p7_hmm_ScoreDataComputeRest(om, data);
+      {
+        if ((status = p7_hmm_ScoreDataComputeRest(om, data)) != eslOK) goto ERROR;
+      }
 
     p7_pli_ExtendAndMergeWindows (om, data, &msv_windowlist, 0);
 
@@ -1682,7 +1690,7 @@ p7_Pipeline_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_SCOREDATA *data,
             use_length = window->length - overext + 1;
 
             if (use_length >= 8 && window->length >= 8) { // if both halves are kinda long, split the first half off as a new window
-              p7_hmmwindow_new(&msv_windowlist, seg_id + (is_compl?-1:1), window->n, window->fm_n, window->k+use_length-1, use_length, window->score, window->complementarity, fm_cfg->meta->seq_data[seg_id].length);
+              if (p7_hmmwindow_new(&msv_windowlist, seg_id + (is_compl?-1:1), window->n, window->fm_n, window->k+use_length-1, use_length, window->score, window->complementarity, fm_cfg->meta->seq_data[seg_id].length) == NULL) { status = eslEMEM; goto ERROR; }
               window = msv_windowlist.windows + i; // it may have moved due a a realloc
               window->k      +=  use_length;
               window->length  =  overext;
@@ -1700,7 +1708,7 @@ p7_Pipeline_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_SCOREDATA *data,
     }
 
   /* Pass each remaining window on to the remaining pipeline */
-    p7_hmmwindow_init(&vit_windowlist);
+    if ((status = p7_hmmwindow_init(&vit_windowlist)) != eslOK) goto ERROR;
 
 
     for (i=0; i<msv_windowlist.count; i++){

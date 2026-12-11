@@ -251,6 +251,7 @@ p7_MSVFilter(const ESL_DSQ *dsq, int L, const P7_OPROFILE *om, P7_OMX *ox, float
  * Returns:   <eslOK> on success.
  *
  * Throws:    <eslEINVAL> if <ox> allocation is too small.
+ *            <eslEMEM> if <windowlist> can't grow.
  */
 int
 p7_SSVFilter_longtarget(const ESL_DSQ *dsq, int L, P7_OPROFILE *om, P7_OMX *ox, const P7_SCOREDATA *ssvdata,
@@ -421,7 +422,7 @@ p7_SSVFilter_longtarget(const ESL_DSQ *dsq, int L, P7_OPROFILE *om, P7_OMX *ox, 
         ret_sc /= om->scale_b;
         ret_sc -= 3.0; // that's ~ L \log \frac{L}{L+3}, for our NN,CC,JJ
 
-        p7_hmmwindow_new(  windowlist,
+        if (p7_hmmwindow_new(  windowlist,
                            0,                  // sequence_id; used in the FM-based filter, but not here
                            target_start,       // position in the target at which the diagonal starts
                            0,                  // position in the target fm_index at which diagonal starts;  not used here, just in FM-based filter
@@ -430,7 +431,7 @@ p7_SSVFilter_longtarget(const ESL_DSQ *dsq, int L, P7_OPROFILE *om, P7_OMX *ox, 
                            ret_sc,             // score of diagonal
                            p7_NOCOMPLEMENT,    // always p7_NOCOMPLEMENT here;  varies in FM-based filter
                            L
-                           );
+                           ) == NULL) return eslEMEM;
 
         i = target_end; // skip forward
       }

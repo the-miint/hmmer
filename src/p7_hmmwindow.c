@@ -52,8 +52,8 @@ p7_hmmwindow_new (P7_HMM_WINDOWLIST *list, uint32_t id, uint32_t pos, uint32_t f
   P7_HMM_WINDOW *window;
 
   if (list->count == list->size) {
-    list->size *= 4;
-    ESL_REALLOC(list->windows, list->size * sizeof(P7_HMM_WINDOW));
+    ESL_REALLOC(list->windows, list->size * 4 * sizeof(P7_HMM_WINDOW));
+    list->size *= 4;  // miint: only once it has grown, so a failure leaves the list as it was
   }
   window = list->windows + list->count;
 
