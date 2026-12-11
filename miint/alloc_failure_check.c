@@ -1,6 +1,6 @@
 /* alloc_failure_check: driver for the alloc-failure check in miint/check.sh.
  *
- * Usage: alloc_failure_check <hmmfile> <seqfile> <target name>
+ * Usage: alloc_failure_check [--long] <hmmfile> <seqfile> <target name>
  *   e.g. alloc_failure_check tutorial/globins4.hmm tutorial/globins45.fa MYG_ESCGI
  * Build: linked with -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc, which
  * routes every allocation HMMER and Easel make through the wrappers below.
@@ -15,6 +15,11 @@
  * gives. It fails when the child crashes, hangs or exits early (as it does
  * on an AddressSanitizer report), when the failing call returns any other
  * status, eslOK included, or when the later searches fail or differ.
+ *
+ * With --long, the search is nhmmer's: the failing call is p7_Pipeline_LongTarget()
+ * on the target's top strand, with a new pipeline and new score data (which the
+ * call fills in), and every later search covers both strands of each sequence,
+ * the reverse complement after the top strand, as nhmmer's serial_loop() does.
  *
  * Easel's exception handler is replaced by one that records and returns, as
  * duckdb-miint's is. Prints one line per k, then a summary. Exits 0 if every
@@ -78,19 +83,28 @@ record_exception(int code, int use_errno, char *file, int line, char *format, va
 }
 
 /* --- the search --- */
-static P7_OPROFILE *om;
-static P7_BG       *bg;
-static P7_HMM      *hmm;
-static ESL_SQ     **sqs;
-static int          nsq;
+static P7_OPROFILE  *om;
+static P7_BG        *bg;
+static P7_HMM       *hmm;
+static ESL_SQ      **sqs;
+static ESL_SQ      **rcs;               /* --long: each sequence's reverse complement */
+static int           nsq;
+static int           long_target = 0;   /* --long */
+static P7_SCOREDATA *data = NULL;       /* --long: the current pipeline's */
 
 static P7_PIPELINE *
 new_pipeline(void)
 {
-  P7_PIPELINE *pli = p7_pipeline_Create(NULL, hmm->M, 100, FALSE, p7_SEARCH_SEQS);
+  P7_PIPELINE *pli = p7_pipeline_Create(NULL, hmm->M, 100, long_target, p7_SEARCH_SEQS);
 
   if (pli == NULL || p7_pli_NewModel(pli, om, bg) != eslOK) { fprintf(stderr, "can't make a pipeline\n"); exit(3); }
-  pli->Z = nsq; pli->Z_setby = p7_ZSETBY_OPTION;
+  if (long_target)
+    {
+      pli->strands = p7_STRAND_BOTH;
+      p7_hmm_ScoreDataDestroy(data);
+      if ((data = p7_hmm_ScoreDataCreate(om, NULL)) == NULL) { fprintf(stderr, "can't make score data\n"); exit(3); }
+    }
+  else { pli->Z = nsq; pli->Z_setby = p7_ZSETBY_OPTION; }
   return pli;
 }
 
@@ -98,6 +112,7 @@ static int
 search_one(P7_PIPELINE *pli, P7_TOPHITS *th, int i)
 {
   p7_pli_NewSeq(pli, sqs[i]);
+  if (long_target) return p7_Pipeline_LongTarget(pli, om, data, bg, th, i, sqs[i], p7_NOCOMPLEMENT, NULL, NULL, NULL);
   p7_bg_SetLength(bg, sqs[i]->n);
   p7_oprofile_ReconfigLength(om, sqs[i]->n);
   return p7_Pipeline(pli, om, bg, sqs[i], NULL, th);
@@ -142,6 +157,12 @@ search_all(P7_PIPELINE *pli, int *ret_status)
     {
       if ((*ret_status = search_one(pli, th, i)) != eslOK) { p7_tophits_Destroy(th); return NULL; }
       p7_pipeline_Reuse(pli);
+      if (long_target)
+        {
+          *ret_status = p7_Pipeline_LongTarget(pli, om, data, bg, th, i, rcs[i], p7_COMPLEMENT, NULL, NULL, NULL);
+          if (*ret_status != eslOK) { p7_tophits_Destroy(th); return NULL; }
+          p7_pipeline_Reuse(pli);
+        }
     }
   s = dump(th);
   p7_tophits_Destroy(th);
@@ -185,12 +206,13 @@ main(int argc, char **argv)
   P7_PROFILE   *gm   = NULL;
   char          errbuf[eslERRBUFSIZE];
   char         *reference;
-  int           target;
+  int           target, i;
   long          n, k;
   int           npass = 0, nfail = 0;
   int           status;
 
-  if (argc != 4) { fprintf(stderr, "usage: alloc_failure_check <hmmfile> <seqfile> <target name>\n"); return 3; }
+  if (argc == 5 && strcmp(argv[1], "--long") == 0) { long_target = 1; argc--; argv++; }
+  if (argc != 4) { fprintf(stderr, "usage: alloc_failure_check [--long] <hmmfile> <seqfile> <target name>\n"); return 3; }
   esl_exception_SetHandler(record_exception);
   p7_FLogsumInit();
 
@@ -206,6 +228,17 @@ main(int argc, char **argv)
   for (target = 0; target < nsq; target++)
     if (strcmp(sqs[target]->name, argv[3]) == 0) break;
   if (target == nsq) { fprintf(stderr, "no sequence %s in %s\n", argv[3], argv[2]); return 3; }
+  if (long_target)
+    {
+      if (abc->complement == NULL) { fprintf(stderr, "--long needs a DNA or RNA model\n"); return 3; }
+      rcs = malloc(sizeof(ESL_SQ *) * nsq);
+      for (i = 0; i < nsq; i++)
+        {
+          rcs[i] = esl_sq_CreateDigital(abc);
+          esl_sq_Copy(sqs[i], rcs[i]);
+          esl_sq_ReverseComplement(rcs[i]);
+        }
+    }
 
   bg = p7_bg_Create(abc);
   gm = p7_profile_Create(hmm->M, abc);

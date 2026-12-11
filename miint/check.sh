@@ -49,7 +49,9 @@ build() { # dir configure-args...
 # paths patched in M0, and the profile parser miint reads models with,
 # from p7_hmmfile_OpenBuffer() through p7_Calibrate() (which a HMMER2
 # profile runs on read). Each later milestone adds the functions it
-# reaches.
+# reaches: nhmmer's long-target search (both SIMD copies of its
+# filters, as miint builds either), the score data it needs, and
+# p7_Builder_MaxLength(), which miint calls for a model without MAXL.
 #   <file>:<function>
 AUDIT_FUNCS="
 src/p7_domaindef.c:reparameterize_model
@@ -64,19 +66,37 @@ src/p7_hmm.c:p7_hmm_CreateShell
 src/p7_hmm.c:p7_hmm_CreateBody
 src/p7_hmm.c:p7_hmm_SetConsensus
 src/evalues.c:p7_Calibrate
+src/p7_pipeline.c:p7_Pipeline_LongTarget
+src/p7_pipeline.c:p7_pli_postSSV_LongTarget
+src/p7_pipeline.c:p7_pli_ExtendAndMergeWindows
+src/p7_hmmwindow.c:p7_hmmwindow_init
+src/p7_hmmwindow.c:p7_hmmwindow_new
+src/impl_sse/msvfilter.c:p7_SSVFilter_longtarget
+src/impl_sse/vitfilter.c:p7_ViterbiFilter_longtarget
+src/impl_neon/msvfilter.c:p7_SSVFilter_longtarget
+src/impl_neon/vitfilter.c:p7_ViterbiFilter_longtarget
+src/p7_scoredata.c:p7_hmm_ScoreDataCreate
+src/p7_scoredata.c:scoredata_GetSSVScoreArrays
+src/p7_scoredata.c:p7_hmm_ScoreDataComputeRest
+src/p7_maxlength.c:p7_Builder_MaxLength
 "
-# Calls whose status must be checked; a bare statement drops it.
-# reparameterize_model() can only fail when given a sequence (sq).
-AUDIT_MUST_CHECK='^[[:space:]]*(p7_tophits_CreateNextHit[[:space:]]*\(|reparameterize_model[[:space:]]*\([^)]*[(,][[:space:]]*sq[[:space:]]*,)'
+# Calls whose status must be checked; a bare statement (indented, unlike
+# the function's own definition) drops it. reparameterize_model() can
+# only fail when given a sequence (sq). p7_hmmwindow_new() returns NULL
+# when it can't grow the list.
+AUDIT_MUST_CHECK='^[[:space:]]+(p7_tophits_CreateNextHit[[:space:]]*\(|reparameterize_model[[:space:]]*\([^)]*[(,][[:space:]]*sq[[:space:]]*,'
+AUDIT_MUST_CHECK+='|p7_omx_GrowTo[[:space:]]*\(|p7_bg_FilterScore[[:space:]]*\(|p7_hmmwindow_init[[:space:]]*\(|p7_hmmwindow_new[[:space:]]*\('
+AUDIT_MUST_CHECK+='|p7_SSVFilter_longtarget[[:space:]]*\(|p7_ViterbiFilter_longtarget[[:space:]]*\(|scoredata_GetSSVScoreArrays[[:space:]]*\('
+AUDIT_MUST_CHECK+='|p7_hmm_ScoreDataComputeRest[[:space:]]*\()'
 AUDIT_EXITS='(^|[^_a-zA-Z0-9])(p7_Fail|p7_Die|esl_fatal|exit|abort)[[:space:]]*\('
 check_fatal_audit() {
   local entry file func body found=""
   for entry in $AUDIT_FUNCS; do
     file=${entry%%:*}; func=${entry#*:}
     # A function body runs from "<func>(" at column 0 to the next "}" at column 0.
-    body=$(awk -v f="$func" '$0 ~ "^"f"[ \t]*\\(" {on=1} on {print FILENAME":"FNR": "$0} on && /^}/ {exit}' "$ROOT/$file" |
+    body=$(awk -v f="$func" '$0 ~ "^"f"[ \t]*\\(" {on=1} on {print FILENAME":"FNR": "$0} on && /^}/ {exit}' "$ROOT/$file" 2> /dev/null |
            sed -e 's|//.*||' -e 's|/\*.*\*/||g')   # ignore one-line comments
-    if [ -z "$body" ]; then fail "fatal-audit" "function $func not found in $file"; return; fi
+    if [ -z "$body" ]; then found+="      not found: $func in $file"$'\n'; continue; fi
     found+=$(echo "$body" | grep -E -- "$AUDIT_EXITS" | sed "s|^|      exit call in $func: |")$'\n'
     found+=$(echo "$body" | grep -E -- "$(echo "$AUDIT_MUST_CHECK" | sed 's/^\^/^[^:]*:[0-9]*: /')" | sed "s|^|      unchecked in $func: |")$'\n'
   done
@@ -190,7 +210,10 @@ want ftz-daz-off && check_ftz_daz
 # calloc and realloc with the linker's --wrap (GNU ld, lld). Two pairs:
 # globins4 vs globins45, failing on its first sequence; fn3 vs globins45
 # plus 7LESS_DROME (the tutorial's UniProt file, written as FASTA by the
-# build's esl-reformat), failing on 7LESS_DROME, which fn3 hits.
+# build's esl-reformat), failing on 7LESS_DROME, which fn3 hits. And,
+# with --long, nhmmer's long-target search: MADE1 vs residues
+# 300001..306000 of dna_target.fa, which it hits on both strands,
+# failing on the top strand's p7_Pipeline_LongTarget() call.
 # alloc-failure-asan runs the same under AddressSanitizer, which reports
 # a heap overflow or use after free that doesn't crash; a report ends
 # the child with exit 86.
@@ -200,10 +223,11 @@ WRAP="-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc"
 ASAN="-fsanitize=address -fno-omit-frame-pointer"
 
 # Build HMMER and the driver in <dir> with extra compiler flags, then
-# fail each allocation for both pairs. <name> is the check's name.
+# fail each allocation for every pair. <name> is the check's name.
 run_alloc_failure() { # name dir cflags
   local name=$1 dir=$2 cflags=$3 bin="$2/alloc_failure_check" seqs="$2/globins45_7LESS_DROME.fa"
-  local pair model seqfile target log rc
+  local slice="$2/dna_target_300001-306000.fa"
+  local pair model seqfile target mode log rc
   local nbad ncall nok nafter why=""
   if [ -z "$cflags" ]; then build "$dir"; else build "$dir" CFLAGS="-O1 -g $cflags" LDFLAGS="$cflags"; fi ||
     { fail "$name" "build failed"; return; }
@@ -216,9 +240,14 @@ run_alloc_failure() { # name dir cflags
      ! "$dir/easel/miniapps/esl-reformat" fasta "$ROOT/tutorial/7LESS_DROME" >> "$seqs"; then
     fail "$name" "could not write $seqs"; return
   fi
-  for pair in "globins4 $ROOT/tutorial/globins45.fa MYG_ESCGI" "fn3 $seqs 7LESS_DROME"; do
-    set -- $pair; model=$1; seqfile=$2; target=$3; log="$dir/$model-$target.log"
-    ASAN_OPTIONS=exitcode=86:detect_leaks=0 "$bin" "$ROOT/tutorial/$model.hmm" "$seqfile" "$target" > "$log" 2>&1; rc=$?
+  if ! awk 'NR > 1 { s = s $0 } END { print ">humanchr1_frag_300001_306000"; print substr(s, 300001, 6000) }' \
+         "$ROOT/tutorial/dna_target.fa" > "$slice"; then
+    fail "$name" "could not write $slice"; return
+  fi
+  for pair in "globins4 $ROOT/tutorial/globins45.fa MYG_ESCGI" "fn3 $seqs 7LESS_DROME" \
+              "MADE1 $slice humanchr1_frag_300001_306000 --long"; do
+    set -- $pair; model=$1; seqfile=$2; target=$3; mode=${4:-}; log="$dir/$model-$target.log"
+    ASAN_OPTIONS=exitcode=86:detect_leaks=0 "$bin" $mode "$ROOT/tutorial/$model.hmm" "$seqfile" "$target" > "$log" 2>&1; rc=$?
     case $rc in
       0) ;;
       1) nbad=$(grep -c $'\tFAIL\t' "$log")
@@ -250,6 +279,129 @@ check_alloc_failure_asan() {
 }
 want alloc-failure      && check_alloc_failure
 want alloc-failure-asan && check_alloc_failure_asan
+
+# The checks below share one build with configure's defaults, made once
+# per run.
+PLAIN="$ROOT/build-miint-plain"
+PLAIN_STATUS=""
+plain_build() {
+  if [ -z "$PLAIN_STATUS" ]; then
+    if build "$PLAIN"; then PLAIN_STATUS=0; else PLAIN_STATUS=1; fi
+  fi
+  return "$PLAIN_STATUS"
+}
+
+# --- longtarget-scratch: p7_Pipeline_LongTarget()'s scratch, once --------
+# Each p7_Pipeline_LongTarget() call allocated an optimized profile it
+# never reads, and an emission array of Kp * (M+1) floats that it zeroes:
+# about 7% of nhmmer's time on reads, which take two calls each. miint
+# keeps one pipeline per thread, so the scratch can live in the pipeline.
+# miint/longtarget_scratch_check.c searches dna_target.fa with MADE1 six
+# times, alternating strands, with one pipeline: no call after the first
+# may allocate a block whose size grows with the model, or zero the
+# emission array, and each must find the first call's hits on its strand.
+# Then 3box, 2OG-FeII_Oxy_3-nt and MADE1 again (M = 20, 315, 80), on the
+# same pipeline, must each find what a new pipeline finds. It wraps
+# malloc, calloc, realloc and memset with the linker's --wrap.
+check_longtarget_scratch() {
+  local name="longtarget-scratch" bin="$PLAIN/longtarget_scratch_check" log="$PLAIN/longtarget_scratch_check.out"
+  local rc nalloc nzero ncall nmodel nother
+  if ! echo 'int main(void){return 0;}' | ${CC:-cc} -x c -o /dev/null - $WRAP,--wrap=memset > /dev/null 2>&1; then
+    skip "$name" "the linker lacks --wrap"; return
+  fi
+  plain_build || { fail "$name" "build failed"; return; }
+  if ! step "$PLAIN/longtarget_scratch_check.log" ${CC:-cc} -O2 -g -Wall -I"$PLAIN/src" -I"$PLAIN/easel" -I"$ROOT/src" \
+         -I"$ROOT/easel" -o "$bin" "$ROOT/miint/longtarget_scratch_check.c" "$PLAIN/src/libhmmer.a" "$PLAIN/easel/libeasel.a" \
+         "$PLAIN/libdivsufsort/libdivsufsort.a" -lpthread -lm $WRAP,--wrap=memset; then
+    fail "$name" "could not build miint/longtarget_scratch_check.c"; return
+  fi
+  "$bin" "$ROOT/tutorial/dna_target.fa" 6 "$ROOT/tutorial/MADE1.hmm" "$ROOT/testsuite/3box.hmm" \
+    "$ROOT/testsuite/2OG-FeII_Oxy_3-nt.hmm" "$ROOT/tutorial/MADE1.hmm" > "$log" 2>&1; rc=$?
+  case $rc in
+    0) pass "$name" ;;
+    1) nalloc=$(grep -c 'allocated the scratch again' "$log"); nzero=$(grep -c 'zeroed the emission array again' "$log")
+       ncall=$(grep -c 'hits differ from call' "$log"); nmodel=$(grep -c 'hits differ from a new pipeline' "$log")
+       nother=$(( $(grep -c '^call ' "$log") - 2 ))
+       fail "$name" "of $nother later calls, $nalloc allocated the scratch again, $nzero zeroed the emission array again, $ncall found other hits; $nmodel of $(grep -c '^model ' "$log") models found other hits than a new pipeline (log: $log)" ;;
+    *) fail "$name" "premise not met: $(tail -n 1 "$log")" ;;
+  esac
+}
+want longtarget-scratch && check_longtarget_scratch
+
+# --- tophits-reuse-decl: hmmer.h declares p7_tophits_Reuse() ------------
+# miint empties a hit list with p7_tophits_Reuse() between searches, and
+# hmmer.h didn't declare it, so miint declared it itself.
+# miint/tophits_reuse_decl.c calls it with only hmmer.h included,
+# compiled with -Werror=implicit-function-declaration.
+check_tophits_reuse_decl() {
+  local name="tophits-reuse-decl" log="$PLAIN/tophits_reuse_decl.log"
+  plain_build || { fail "$name" "build failed"; return; }
+  if ${CC:-cc} -c -Wall -Werror=implicit-function-declaration -I"$PLAIN/src" -I"$PLAIN/easel" -I"$ROOT/src" \
+       -I"$ROOT/easel" -o "$PLAIN/tophits_reuse_decl.o" "$ROOT/miint/tophits_reuse_decl.c" > "$log" 2>&1; then
+    pass "$name"
+  else
+    fail "$name" "$(grep -m1 'error' "$log" | sed "s|$ROOT/||") (log: $log)"
+  fi
+}
+want tophits-reuse-decl && check_tophits_reuse_decl
+
+# --- maxlength-link: p7_Builder_MaxLength() without p7_builder.c --------
+# miint computes a model's MAXL when it has none, as nhmmer does, but
+# compiles HMMER's search files, not the model builder, whose
+# p7_builder.c needs Easel files miint doesn't compile. MIINT_SOURCES is
+# the list in duckdb-miint's cmake/deps/hmmer.cmake (keep them in step;
+# IMPL and SIMD stand for configure's impl_sse or impl_neon), with
+# src/p7_maxlength.c, the file p7_Builder_MaxLength() moves to.
+# miint/maxlength_check.c is linked against an archive of only those
+# objects, then run on MADE1.hmm and on a copy without its MAXL line:
+# both must give MADE1's MAXL, 426.
+MIINT_SOURCES="
+src/emit.c src/errors.c src/evalues.c src/fm_alphabet.c src/fm_general.c src/fm_sse.c src/fm_ssv.c
+src/generic_decoding.c src/generic_fwdback.c src/generic_optacc.c src/hmmer.c src/logsum.c src/modelconfig.c
+src/modelstats.c src/p7_alidisplay.c src/p7_bg.c src/p7_domain.c src/p7_domaindef.c src/p7_gmx.c src/p7_hit.c
+src/p7_hmm.c src/p7_hmmfile.c src/p7_hmmwindow.c src/p7_maxlength.c src/p7_pipeline.c src/p7_profile.c
+src/p7_scoredata.c src/p7_spensemble.c src/p7_tophits.c src/p7_trace.c src/tracealign.c
+src/IMPL/decoding.c src/IMPL/fwdback.c src/IMPL/io.c src/IMPL/msvfilter.c src/IMPL/null2.c src/IMPL/optacc.c
+src/IMPL/p7_omx.c src/IMPL/p7_oprofile.c src/IMPL/ssvfilter.c src/IMPL/stotrace.c src/IMPL/vitfilter.c
+easel/easel.c easel/esl_alphabet.c easel/esl_arr2.c easel/esl_arr3.c easel/esl_bitfield.c easel/esl_cluster.c
+easel/esl_dirichlet.c easel/esl_exponential.c easel/esl_fileparser.c easel/esl_getopts.c easel/esl_gumbel.c
+easel/esl_hmm.c easel/esl_keyhash.c easel/esl_mem.c easel/esl_minimizer.c easel/esl_msa.c easel/esl_rand64.c
+easel/esl_random.c easel/esl_randomseq.c easel/esl_sq.c easel/esl_SIMD.c easel/esl_ssi.c easel/esl_stack.c
+easel/esl_stats.c easel/esl_stopwatch.c easel/esl_vectorops.c easel/esl_wuss.c
+"
+check_maxlength_link() {
+  local name="maxlength-link" lib="$PLAIN/libmiint_hmmer.a" bin="$PLAIN/maxlength_check" noml="$PLAIN/MADE1_noMAXL.hmm"
+  local impl src o objs="" missing="" f out rc why=""
+  plain_build || { fail "$name" "build failed"; return; }
+  impl=$(sed -n 's/^IMPLDIR *= *//p' "$PLAIN/src/Makefile")
+  for src in $MIINT_SOURCES; do
+    src=${src/IMPL/$impl}; src=${src/SIMD/${impl#impl_}}
+    o="$PLAIN/${src%.c}.o"
+    if [ -f "$o" ]; then objs+=" $o"; else missing+=" $src"; fi
+  done
+  # An archive that holds only its magic string is empty: rewrite it each run.
+  if ! printf '!<arch>\n' > "$lib" || ! step "$PLAIN/libmiint_hmmer.log" ar rcs "$lib" $objs; then
+    fail "$name" "could not write $lib"; return
+  fi
+  if ! ${CC:-cc} -O2 -g -Wall -I"$PLAIN/src" -I"$PLAIN/easel" -I"$ROOT/src" -I"$ROOT/easel" -o "$bin" \
+       "$ROOT/miint/maxlength_check.c" "$lib" -lpthread -lm > "$PLAIN/maxlength_check.log" 2>&1; then
+    why="the link failed: $(grep -o 'undefined reference to [^ ]*' "$PLAIN/maxlength_check.log" | sort -u | paste -sd ' ')"
+    [ -n "$missing" ] && why+="; no object for:$missing"
+    fail "$name" "$why (log: $PLAIN/maxlength_check.log)"; return
+  fi
+  if [ -n "$missing" ]; then fail "$name" "no object for:$missing"; return; fi
+  grep -v '^MAXL ' "$ROOT/tutorial/MADE1.hmm" > "$noml"
+  for f in "$ROOT/tutorial/MADE1.hmm" "$noml"; do
+    out=$("$bin" "$f" 426 2>&1); rc=$?
+    case $rc in
+      0) ;;
+      1) why+="$out; " ;;
+      *) fail "$name" "premise not met: $out"; return ;;
+    esac
+  done
+  if [ -z "$why" ]; then pass "$name"; else fail "$name" "${why%; }"; fi
+}
+want maxlength-link && check_maxlength_link
 
 # --- summary ------------------------------------------------------------
 echo "----"
