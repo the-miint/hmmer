@@ -80,6 +80,7 @@ In an existing clone, run `git submodule update --init`.
 | `147d67a4` | miint | The long-target search returns each failed allocation as `eslEMEM`, leaving the pipeline, the model and the background as a new search needs them. The long-target functions check `p7_hmmwindow_init()`, `p7_hmmwindow_new()`, `p7_omx_GrowTo()`, both long-target filters (which now return `eslEMEM` when their window list can't grow, SSE and NEON) and `p7_hmm_ScoreDataComputeRest()`; `p7_hmmwindow_new()` updates the list's size only once it has grown; `p7_pli_postViterbi_LongTarget()` hands each domain's display to its hit, so `p7_domaindef_Reuse()` doesn't free it again after an error; `rescore_isolated_domain()` undoes its reparameterization of the background and the model on an error; `p7_hmm_ScoreDataComputeRest()` no longer destroys the caller's score data on an error, and `p7_hmm_ScoreDataCreate()` checks `scoredata_GetSSVScoreArrays()`. | `fatal-audit`: 15 sites before, 0 after. `alloc-failure`'s long-target pair: 33 of 116 injections failed before (128 of 131 before `553aab47`), 0 after; the same under `alloc-failure-asan`. |
 | `bfa66d75` | miint (tests only) | `alloc-failure` and `alloc-failure-asan` also fail each allocation of `p7_pipeline_Create()` in turn, for every pair: each must give NULL, and a new pipeline must then search as before. duckdb-miint makes a pipeline per thread. | Fails before `73b976c5`: 58 of 59 injections per pair (30 crashed, 28 returned a pipeline missing a part). |
 | `73b976c5` | miint | `p7_pipeline_Create()` and `p7_domaindef_Create()` set every field their `Destroy()` frees before their first error exit, where an early failure freed garbage. `p7_pipeline_Create()` checks `esl_randomness_CreateFast()` and `p7_domaindef_Create()`, which checks its trace ensemble and its two traces: each returned a pipeline without the part. Upstream develop is the same. | `alloc-failure`: 0 of the 59 fail. |
+| `2d1eee90` | miint (tool only) | `miint/oracle_nhmmer.c`, duckdb-miint's parity oracle for the long-target search (see "Building the parity oracle"). | Agrees with `nhmmer --cpu 0` on 28 cases, below. |
 
 Housekeeping commits sit among them: `.gitignore` entries, a refactor of the parser tests' shared must-fail check
 into `expect_eformat()`, this README, and a submodule bump for the Easel README.
@@ -197,6 +198,11 @@ implementation with POSIX threads on.
   nonzero seed, the pipeline resets its RNG to that seed before each stochastic trace ensemble
   (`region_trace_ensemble()`, `src/p7_domaindef.c`). So a target's domains depend neither on `--cpu` nor on the
   targets searched before it. `--seed 0` turns the reset off, and results are then not reproducible.
+- **The expected values are x86-64 values.** x86-64's baseline instruction set has no fused multiply-add, so
+  there HMMER computes without one. On arm64 the compiler fuses multiply-adds, and HMMER's results move: up to
+  0.0064 bits in a score on `oracle_hmmsearch`'s fixtures. Built with `-ffp-contract=off`, the arm64 oracle
+  matches x86-64's bit for bit. An oracle built on arm64, or on x86-64 with `-mfma` or `-march=native`, gives
+  that build's values, not the ones duckdb-miint's fixtures hold.
 
 ### `oracle_hmmsearch`
 
@@ -214,3 +220,33 @@ cc -O2 -Wall -Isrc -Ieasel -o oracle_hmmsearch miint/oracle_hmmsearch.c \
   src/libhmmer.a easel/libeasel.a libdivsufsort/libdivsufsort.a -lpthread -lm
 ./oracle_hmmsearch tutorial/fn3.hmm tutorial/7LESS_DROME
 ```
+
+### `oracle_nhmmer`
+
+`nhmmer` rounds what it prints. `miint/oracle_nhmmer.c` runs its serial search of an HMM file against a sequence
+file (`serial_master()` and `serial_loop()`, as `--cpu 0` runs them), with `nhmmer`'s own option rows, and prints
+each reported hit's columns at full precision: the hit's natural-log P-value before `log(N/W)` is added, its
+P-value and E-value, score and bias in bits, inclusion, the mean posterior, and the model, alignment and envelope
+intervals, half-open on the top strand, with the strand. Then, for checking, the target's length, the model's, N
+and W. The tests of duckdb-miint's `search_sequences_nhmmer` take their expected values from it. Build it as
+`oracle_hmmsearch`:
+
+```sh
+cc -O2 -Wall -Isrc -Ieasel -o oracle_nhmmer miint/oracle_nhmmer.c \
+  src/libhmmer.a easel/libeasel.a libdivsufsort/libdivsufsort.a -lpthread -lm
+./oracle_nhmmer tutorial/MADE1.hmm tutorial/dna_target.fa
+```
+
+At `2d1eee90` it agrees with `nhmmer --cpu 0` from the same build at the precision `nhmmer` prints, on every
+`--tblout` field but the description and on every field of the main output's hit annotation lines (inclusion and
+the mean posterior among them), on 28 cases:
+- `MADE1` against `dna_target.fa`, with and without the model's MAXL line;
+- 600 MADE1 copies in 647 kb, at the default block length and at 50000, 50211 and 61001, and after a 100 kb
+  sequence;
+- Rfam's 5S model against three bacterial genomes;
+- every search option duckdb-miint offers, as its `nhmmer` flag.
+
+A hit's values at full precision depend on where the windows fall. On the 600 copies after the 100 kb sequence,
+95 of the 1220 hits differ in their last float bits between `--block_length 50000` and the default, and their
+printed values agree. So duckdb-miint compares against the oracle run with the block length the search used. N
+does not depend on it: it is the residues searched, once per strand.
