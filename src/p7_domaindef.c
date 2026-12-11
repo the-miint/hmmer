@@ -80,7 +80,9 @@ p7_domaindef_Create(ESL_RANDOMNESS *r)
   ddef->n2sc = NULL;
   ddef->sp   = NULL;
   ddef->tr   = NULL;
+  ddef->gtr  = NULL;   /* miint: p7_domaindef_Destroy() on the ERROR path frees it; it freed it unset */
   ddef->dcl  = NULL;
+  ddef->ndom = 0;
 
   /* level 2 alloc: posterior prob arrays */
   ESL_ALLOC(ddef->mocc, sizeof(float) * (Lalloc+1));
@@ -115,9 +117,9 @@ p7_domaindef_Create(ESL_RANDOMNESS *r)
   ddef->min_endpointp = 0.02;
 
   /* allocate reusable, growable objects that domain def reuses for each seq */
-  ddef->sp  = p7_spensemble_Create(1024, 64, 32); /* init allocs = # sampled pairs; max endpoint range; # of domains */
-  ddef->tr  = p7_trace_CreateWithPP();
-  ddef->gtr = p7_trace_Create();
+  if ((ddef->sp  = p7_spensemble_Create(1024, 64, 32)) == NULL) { status = eslEMEM; goto ERROR; } /* init allocs = # sampled pairs; max endpoint range; # of domains */
+  if ((ddef->tr  = p7_trace_CreateWithPP())            == NULL) { status = eslEMEM; goto ERROR; }
+  if ((ddef->gtr = p7_trace_Create())                  == NULL) { status = eslEMEM; goto ERROR; }
 
   /* keep a copy of ptr to the RNG */
   ddef->r            = r;  

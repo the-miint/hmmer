@@ -108,6 +108,10 @@ p7_pipeline_Create(const ESL_GETOPTS *go, int M_hint, int L_hint, int long_targe
   int          status;
 
   ESL_ALLOC(pli, sizeof(P7_PIPELINE));
+  /* miint: p7_pipeline_Destroy() on the ERROR path frees these; it freed them unset */
+  pli->fwd     = pli->bck = pli->oxf = pli->oxb = NULL;
+  pli->r       = NULL;
+  pli->ddef    = NULL;
   pli->lt_objs = NULL;
 
   pli->do_alignment_score_calc = 0;
@@ -123,9 +127,9 @@ p7_pipeline_Create(const ESL_GETOPTS *go, int M_hint, int L_hint, int long_targe
    * variability. As a special case, if seed==0, we choose an arbitrary one-time 
    * seed: time() sets the seed, and we turn off the reinitialization.
    */
-  pli->r                  =  esl_randomness_CreateFast(seed);
+  if ((pli->r             =  esl_randomness_CreateFast(seed)) == NULL) goto ERROR;
   pli->do_reseeding       = (seed == 0) ? FALSE : TRUE;
-  pli->ddef               = p7_domaindef_Create(pli->r);
+  if ((pli->ddef          = p7_domaindef_Create(pli->r))     == NULL) goto ERROR;
   pli->ddef->do_reseeding = pli->do_reseeding;
 
   /* Configure reporting thresholds */
