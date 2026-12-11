@@ -16,6 +16,10 @@
  * on an AddressSanitizer report), when the failing call returns any other
  * status, eslOK included, or when the later searches fail or differ.
  *
+ * Then it fails each allocation of p7_pipeline_Create() in turn, the same way:
+ * each must give NULL, and a new pipeline must then search as the first one did.
+ * These lines are labelled "create k=".
+ *
  * With --long, the search is nhmmer's: the failing call is p7_Pipeline_LongTarget()
  * on the target's top strand, with a new pipeline and new score data (which the
  * call fills in), and every later search covers both strands of each sequence,
@@ -171,11 +175,13 @@ search_all(P7_PIPELINE *pli, int *ret_status)
 
 /* The child for injection <k>: writes "call <status> <injected> <message>" to <out> after the failing
  * call, then "after SAME", "after DIFFERENT" or "after FAILED <status>" after the searches that follow.
+ * If <creating>, the failing call is p7_pipeline_Create(), its status eslEMEM for NULL and eslOK for a
+ * pipeline, and the searches after it use a new pipeline.
  */
 static void
-child(long k, int target, const char *reference, FILE *out)
+child(long k, int target, int creating, const char *reference, FILE *out)
 {
-  P7_PIPELINE *pli = new_pipeline();
+  P7_PIPELINE *pli = creating ? NULL : new_pipeline();
   P7_TOPHITS  *th  = p7_tophits_Create();
   char        *after;
   int          status;
@@ -183,12 +189,16 @@ child(long k, int target, const char *reference, FILE *out)
   alarm(60);
   exc_msg[0] = '\0';
   armed = 1; nalloc = 0; fail_at = k; injected = 0;
-  status = search_one(pli, th, target);
+  if (creating) {
+    pli    = p7_pipeline_Create(NULL, hmm->M, 100, long_target, p7_SEARCH_SEQS);
+    status = (pli == NULL ? eslEMEM : eslOK);
+  } else status = search_one(pli, th, target);
   armed = 0;
   fprintf(out, "call %d %d %s\n", status, injected, exc_msg[0] ? exc_msg : "-");
   fflush(out);
 
-  p7_pipeline_Reuse(pli);
+  if (creating) { p7_pipeline_Destroy(pli); pli = new_pipeline(); }
+  else          p7_pipeline_Reuse(pli);
   after = search_all(pli, &status);
   if      (after == NULL)                fprintf(out, "after FAILED %d\n", status);
   else if (strcmp(after, reference) == 0) fprintf(out, "after SAME\n");
@@ -207,7 +217,7 @@ main(int argc, char **argv)
   char          errbuf[eslERRBUFSIZE];
   char         *reference;
   int           target, i;
-  long          n, k;
+  long          n, ncreate, k;
   int           npass = 0, nfail = 0;
   int           status;
 
@@ -264,12 +274,26 @@ main(int argc, char **argv)
     p7_tophits_Destroy(th); p7_pipeline_Destroy(pli);
   }
 
-  for (k = 1; k <= n; k++)
+  { /* and p7_pipeline_Create()? */
+    P7_PIPELINE *pli;
+    armed = 1; nalloc = 0; fail_at = 0;
+    pli = p7_pipeline_Create(NULL, hmm->M, 100, long_target, p7_SEARCH_SEQS);
+    armed = 0; ncreate = nalloc;
+    if (pli == NULL) { fprintf(stderr, "p7_pipeline_Create() failed with no injection\n"); return 3; }
+    printf("# then each of the %ld allocations of p7_pipeline_Create()\n", ncreate);
+    p7_pipeline_Destroy(pli);
+  }
+
+  for (k = 1; k <= n + ncreate; k++)
     {
       char  line[1024], msg[600] = "-", after[1024] = "";
       int   fd[2], cstatus = 0, cinjected = 0, have_call = 0, ws;
       FILE *in;
       pid_t pid;
+      int         creating = (k > n);
+      long        kk       = creating ? k - n : k;     /* the injection's number within its call */
+      const char *label    = creating ? "create k" : "k";
+      const char *okname   = creating ? "a pipeline" : "eslOK";
 
       if (pipe(fd) != 0) { perror("pipe"); return 3; }
       fflush(stdout); fflush(stderr);
@@ -279,7 +303,7 @@ main(int argc, char **argv)
           FILE *out;
           close(fd[0]);
           if ((out = fdopen(fd[1], "w")) == NULL) _exit(4);
-          child(k, target, reference, out);
+          child(kk, target, creating, reference, out);
         }
       close(fd[1]);
       in = fdopen(fd[0], "r");
@@ -294,28 +318,28 @@ main(int argc, char **argv)
 
       if (! have_call)
         {
-          if (WIFSIGNALED(ws) && WTERMSIG(ws) == SIGALRM) printf("k=%ld\tFAIL\thung in the failing call\n", k);
-          else if (WIFSIGNALED(ws))                       printf("k=%ld\tFAIL\tcrashed in the failing call (%s)\n", k, strsignal(WTERMSIG(ws)));
-          else                                            printf("k=%ld\tFAIL\tdied in the failing call (exit %d)\n", k, WEXITSTATUS(ws));
+          if (WIFSIGNALED(ws) && WTERMSIG(ws) == SIGALRM) printf("%s=%ld\tFAIL\thung in the failing call\n", label, kk);
+          else if (WIFSIGNALED(ws))                       printf("%s=%ld\tFAIL\tcrashed in the failing call (%s)\n", label, kk, strsignal(WTERMSIG(ws)));
+          else                                            printf("%s=%ld\tFAIL\tdied in the failing call (exit %d)\n", label, kk, WEXITSTATUS(ws));
           nfail++;
           continue;
         }
-      if (! cinjected)                 { printf("k=%ld\tFAIL\tthe failing call made fewer than %ld allocations; returned %d\t%s\n", k, k, cstatus, msg); nfail++; continue; }
-      if (cstatus == eslOK)            { printf("k=%ld\tFAIL\treturned eslOK after the failed allocation\t%s\n", k, msg); nfail++; continue; }
-      if (cstatus != eslEMEM)          { printf("k=%ld\tFAIL\treturned %d, not eslEMEM\t%s\n", k, cstatus, msg); nfail++; continue; }
+      if (! cinjected)                 { printf("%s=%ld\tFAIL\tthe failing call made fewer than %ld allocations; returned %d\t%s\n", label, kk, kk, cstatus, msg); nfail++; continue; }
+      if (cstatus == eslOK)            { printf("%s=%ld\tFAIL\treturned %s after the failed allocation\t%s\n", label, kk, okname, msg); nfail++; continue; }
+      if (cstatus != eslEMEM)          { printf("%s=%ld\tFAIL\treturned %d, not eslEMEM\t%s\n", label, kk, cstatus, msg); nfail++; continue; }
       if (after[0] == '\0')
         {
-          if (WIFSIGNALED(ws) && WTERMSIG(ws) == SIGALRM) printf("k=%ld\tFAIL\treturned eslEMEM, then hung searching again\t%s\n", k, msg);
-          else if (WIFSIGNALED(ws))                       printf("k=%ld\tFAIL\treturned eslEMEM, then crashed searching again (%s)\t%s\n", k, strsignal(WTERMSIG(ws)), msg);
-          else                                            printf("k=%ld\tFAIL\treturned eslEMEM, then died searching again (exit %d)\t%s\n", k, WEXITSTATUS(ws), msg);
+          if (WIFSIGNALED(ws) && WTERMSIG(ws) == SIGALRM) printf("%s=%ld\tFAIL\treturned eslEMEM, then hung searching again\t%s\n", label, kk, msg);
+          else if (WIFSIGNALED(ws))                       printf("%s=%ld\tFAIL\treturned eslEMEM, then crashed searching again (%s)\t%s\n", label, kk, strsignal(WTERMSIG(ws)), msg);
+          else                                            printf("%s=%ld\tFAIL\treturned eslEMEM, then died searching again (exit %d)\t%s\n", label, kk, WEXITSTATUS(ws), msg);
           nfail++;
           continue;
         }
-      if (strcmp(after, "SAME") != 0) { printf("k=%ld\tFAIL\treturned eslEMEM; the searches after it: %s\t%s\n", k, after, msg); nfail++; continue; }
-      printf("k=%ld\tpass\treturned eslEMEM; the searches after it: SAME\t%s\n", k, msg);
+      if (strcmp(after, "SAME") != 0) { printf("%s=%ld\tFAIL\treturned eslEMEM; the searches after it: %s\t%s\n", label, kk, after, msg); nfail++; continue; }
+      printf("%s=%ld\tpass\treturned eslEMEM; the searches after it: SAME\t%s\n", label, kk, msg);
       npass++;
     }
 
-  printf("# %ld injections: %d passed, %d failed\n", n, npass, nfail);
+  printf("# %ld injections: %d passed, %d failed\n", n + ncreate, npass, nfail);
   return nfail ? 1 : 0;
 }

@@ -213,7 +213,9 @@ want ftz-daz-off && check_ftz_daz
 # build's esl-reformat), failing on 7LESS_DROME, which fn3 hits. And,
 # with --long, nhmmer's long-target search: MADE1 vs residues
 # 300001..306000 of dna_target.fa, which it hits on both strands,
-# failing on the top strand's p7_Pipeline_LongTarget() call.
+# failing on the top strand's p7_Pipeline_LongTarget() call. For each
+# pair it then fails each allocation of p7_pipeline_Create() in turn:
+# each must give NULL, and a new pipeline must then search as before.
 # alloc-failure-asan runs the same under AddressSanitizer, which reports
 # a heap overflow or use after free that doesn't crash; a report ends
 # the child with exit 86.
@@ -252,10 +254,10 @@ run_alloc_failure() { # name dir cflags
       0) ;;
       1) nbad=$(grep -c $'\tFAIL\t' "$log")
          ncall=$(grep -c -E $'\tFAIL\t(crashed|hung|died) in the failing call' "$log")
-         nok=$(grep -c $'\tFAIL\treturned eslOK' "$log")
+         nok=$(grep -c -E $'\tFAIL\treturned (eslOK|a pipeline) after' "$log")
          nafter=$(grep -c -E $'\tFAIL\treturned eslEMEM, then (crashed|hung|died)' "$log")
          why+="$model on $target, $nbad of $(sed -n 's/^# \([0-9]*\) injections.*/\1/p' "$log") injections failed:"
-         why+=" $ncall crashed in the call, $nok returned eslOK, $nafter crashed after it,"
+         why+=" $ncall crashed in the call, $nok returned eslOK (or a pipeline), $nafter crashed after it,"
          why+=" $((nbad - ncall - nok - nafter)) other (log: $log); " ;;
       *) fail "$name" "premise not met for $model on $target: $(tail -n 1 "$log")"; return ;;
     esac
