@@ -73,12 +73,21 @@ In an existing clone, run `git submodule update --init`.
 | `d0d1ee95` | miint | `rescore_isolated_domain()` checks `p7_Forward()`, `p7_Backward()`, `p7_OptimalAccuracy()`, `p7_OATrace()` and `p7_alidisplay_Create()`; it crashed on a NULL display. Its error path frees a display already made, and its callers return its errors (`eslFAIL`, no domain identified, is still normal). | `alloc-failure`: 2 and 20 injections failed before, 0 and 2 after. |
 | `1820dfff` | miint | `region_trace_ensemble()` checks the stochastic traces, the trace index, `p7_spensemble_Add()` and `p7_spensemble_Cluster()`, and its caller the Forward before it. A failed clustering left no clusters, and the search returned `eslOK` without the region's domains. | `alloc-failure` and `alloc-failure-asan` pass; 0 and 2 injections failed before. |
 | `328d0f34` | miint (tool only) | `miint/oracle_hmmsearch.c`, duckdb-miint's parity oracle for the search (see "Building the parity oracle"). | — |
+| `acbbc9d3` | miint (tests only) | Tests for nhmmer's long-target search, which duckdb-miint runs in process: the `longtarget-scratch`, `tophits-reuse-decl` and `maxlength-link` checks; `fatal-audit` gains the long-target functions and the calls whose status they drop, and lists a function it can't find instead of stopping; `alloc-failure` and `alloc-failure-asan` gain a long-target pair (`alloc_failure_check --long`). | Each fails before the patches that follow, with the output in their rows. |
+| `62ee5966` | miint | `hmmer.h` declares `p7_tophits_Reuse()`, which `p7_tophits.c` defines and duckdb-miint uses to empty a hit list between searches. duckdb-miint declared it itself. | `tophits-reuse-decl`: before, "implicit declaration of function 'p7_tophits_Reuse'". |
+| `fbc76f80` | miint | `p7_Builder_MaxLength()` moves, unchanged, from `p7_builder.c` to `src/p7_maxlength.c`, so that a program can compute a model's MAXL without linking the model builder, whose file needs the rest of the builder and Easel's MSA weighting, clustering and score matrices. duckdb-miint computes MAXL, as nhmmer does, for a model without one. | `maxlength-link`: before, "undefined reference to `p7_Builder_MaxLength'". |
+| `553aab47` | miint; upstream candidate | `p7_Pipeline_LongTarget()` keeps its scratch in the pipeline (`pli->lt_objs`, freed by `p7_pipeline_Destroy()`): the first call makes it, a larger model grows the emission array, which is zeroed only then. Each call allocated it, zeroed the emission array and allocated an optimized profile it never used, about 7% of nhmmer's time on reads. Nothing carries from one call to the next (the function's comment says why). The sequence container keeps its own residue buffer, where the error path freed a dangling one. | `longtarget-scratch`: before, each of 4 later calls with one pipeline allocated the scratch again. nhmmer's output unchanged (below). |
+| `147d67a4` | miint | The long-target search returns each failed allocation as `eslEMEM`, leaving the pipeline, the model and the background as a new search needs them. The long-target functions check `p7_hmmwindow_init()`, `p7_hmmwindow_new()`, `p7_omx_GrowTo()`, both long-target filters (which now return `eslEMEM` when their window list can't grow, SSE and NEON) and `p7_hmm_ScoreDataComputeRest()`; `p7_hmmwindow_new()` updates the list's size only once it has grown; `p7_pli_postViterbi_LongTarget()` hands each domain's display to its hit, so `p7_domaindef_Reuse()` doesn't free it again after an error; `rescore_isolated_domain()` undoes its reparameterization of the background and the model on an error; `p7_hmm_ScoreDataComputeRest()` no longer destroys the caller's score data on an error, and `p7_hmm_ScoreDataCreate()` checks `scoredata_GetSSVScoreArrays()`. | `fatal-audit`: 15 sites before, 0 after. `alloc-failure`'s long-target pair: 33 of 116 injections failed before (128 of 131 before `553aab47`), 0 after; the same under `alloc-failure-asan`. |
 
 Housekeeping commits sit among them: `.gitignore` entries, a refactor of the parser tests' shared must-fail check
 into `expect_eformat()`, this README, and a submodule bump for the Easel README.
 
 On the tutorial examples, the fork's output is identical to stock 3.4's: `hmmsearch` on `globins4`, `fn3` and
-`Pkinase`, and `nhmmer` on `MADE1`.
+`Pkinase`, and `nhmmer` on `MADE1`. The long-target commits (`acbbc9d3` to `147d67a4`) leave the output of `nhmmer`,
+`hmmsearch` and `hmmbuild` as `36a8fb05`'s: byte for byte with `--cpu 0`, and line for line with `--cpu 4`, whose
+`nhmmer` orders hits of equal score as its threads finish them, so that one build's runs can differ in order. The
+inputs: the tutorial's pairs and alignments, `MADE1` without its MAXL line, 600 MADE1 copies in 650 kb (at two block
+lengths), and eight Rfam rRNA models against 50000 reads and three bacterial genomes.
 
 ## Testing
 
@@ -99,8 +108,11 @@ any directory) covers the cases a test driver cannot set up for itself. It build
 | `ubsan-float-cast` | `hmmsearch` on the tutorial globins makes no out-of-range float-to-integer cast. | gcc or clang with `-fsanitize=float-cast-overflow` |
 | `emcc-build` | Easel, libdivsufsort and `libhmmer.a` (with `impl_sse`) compile for WebAssembly with `--enable-sse` and `-msimd128 -msse -msse2`, and configure enabled the SSE code. | `emconfigure`/`emcc` on `PATH` (tested with emsdk 6.0.9 and 3.1.71) |
 | `ftz-daz-off` | `impl_Init()` leaves FTZ and DAZ off. `miint/ftzdaz_check.c`, built with `-msse3` (the case where stock 3.4 set DAZ), calls it and reads MXCSR back. | an x86 host |
-| `alloc-failure` | Each allocation of one `p7_Pipeline()` call, failed in turn by `miint/alloc_failure_check.c`, returns `eslEMEM` without a crash, and the pipeline, reused, then searches as a new one does. globins4 vs globins45 (19 allocations), and fn3 vs globins45 plus 7LESS_DROME (42). | a linker with `--wrap` (GNU ld, lld) |
+| `alloc-failure` | Each allocation of one `p7_Pipeline()` call, failed in turn by `miint/alloc_failure_check.c`, returns `eslEMEM` without a crash, and the pipeline, reused, then searches as a new one does. globins4 vs globins45 (19 allocations), and fn3 vs globins45 plus 7LESS_DROME (42). With `--long`, the same for one `p7_Pipeline_LongTarget()` call, with later searches on both strands: MADE1 vs residues 300001..306000 of `dna_target.fa` (116). | a linker with `--wrap` (GNU ld, lld) |
 | `alloc-failure-asan` | The same under AddressSanitizer, which also catches a heap overflow or use after free that doesn't crash. | as above, and `-fsanitize=address` |
+| `longtarget-scratch` | With one pipeline, no `p7_Pipeline_LongTarget()` call after the first allocates a block whose size grows with the model (the emission array, an optimized profile's blocks) or zeroes the emission array (`miint/longtarget_scratch_check.c`, MADE1 vs `dna_target.fa`, six calls on alternating strands). Each call finds the first call's hits on its strand, and 3box, 2OG-FeII_Oxy_3-nt and MADE1, searched one after another on the same pipeline, each find what a new pipeline finds. | a linker with `--wrap` |
+| `tophits-reuse-decl` | `hmmer.h` declares `p7_tophits_Reuse()`: `miint/tophits_reuse_decl.c` calls it with only `hmmer.h`, compiled with `-Werror=implicit-function-declaration`. | — |
+| `maxlength-link` | `p7_Builder_MaxLength()` links against an archive of only the objects duckdb-miint compiles (`MIINT_SOURCES` in `miint/check.sh`, kept in step with duckdb-miint's `cmake/deps/hmmer.cmake`), and `miint/maxlength_check.c` gets MADE1's MAXL, 426, with and without the file's MAXL line. | — |
 
 A missing tool prints `SKIP` with the reason, and the summary lists it again. The script exits 1 if any check
 fails. Easel's environment checks are in `easel/miint/check.sh`. The two scripts' helpers (`pass`, `fail`, `skip`,
@@ -115,10 +127,16 @@ fails. Easel's environment checks are in `easel/miint/check.sh`. The two scripts
 - `src/p7_hmmfile.c`: `p7_hmmfile_OpenBuffer`, `p7_hmmfile_Read`, `read_asc30hmm`, `read_asc20hmm`
 - `src/p7_hmm.c`: `p7_hmm_CreateShell`, `p7_hmm_CreateBody`, `p7_hmm_SetConsensus`
 - `src/evalues.c`: `p7_Calibrate` (a HMMER2 profile is calibrated on read)
+- `src/p7_pipeline.c`: `p7_Pipeline_LongTarget`, `p7_pli_postSSV_LongTarget`, `p7_pli_ExtendAndMergeWindows`
+- `src/p7_hmmwindow.c`: `p7_hmmwindow_init`, `p7_hmmwindow_new`
+- `src/impl_sse/` and `src/impl_neon/`: `p7_SSVFilter_longtarget` (`msvfilter.c`), `p7_ViterbiFilter_longtarget`
+  (`vitfilter.c`)
+- `src/p7_scoredata.c`: `p7_hmm_ScoreDataCreate`, `scoredata_GetSSVScoreArrays`, `p7_hmm_ScoreDataComputeRest`
+- `src/p7_maxlength.c`: `p7_Builder_MaxLength`
 
-The first four are the search paths patched first. The rest are the profile parser that duckdb-miint reads models
-with. As duckdb-miint reaches more of HMMER, each function it adds to its in-process path joins this list, along
-with any must-check calls in `AUDIT_MUST_CHECK`.
+The first four are the search paths patched first. The next eight are the profile parser that duckdb-miint reads
+models with. The rest are nhmmer's long-target search. As duckdb-miint reaches more of HMMER, each function it adds
+to its in-process path joins this list, along with any must-check calls in `AUDIT_MUST_CHECK`.
 
 The check reads only the bodies of the functions listed, not their callees. It would not have caught the `ALPH
 custom` exit (`03533844`), which happened one call down, inside Easel's `esl_alphabet_Create()`. That
