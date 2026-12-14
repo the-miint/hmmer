@@ -293,21 +293,23 @@ plain_build() {
   return "$PLAIN_STATUS"
 }
 
-# --- longtarget-scratch: p7_Pipeline_LongTarget()'s scratch, once --------
+# --- longtarget-scratch: p7_Pipeline_LongTarget()'s scratch, when used ---
 # Each p7_Pipeline_LongTarget() call allocated an optimized profile it
 # never reads, and an emission array of Kp * (M+1) floats that it zeroes:
-# about 7% of nhmmer's time on reads, which take two calls each. miint
-# keeps one pipeline per thread, so the scratch can live in the pipeline.
-# miint/longtarget_scratch_check.c searches dna_target.fa with MADE1 six
-# times, alternating strands, with one pipeline: no call after the first
-# may allocate a block whose size grows with the model, or zero the
-# emission array, and each must find the first call's hits on its strand.
-# Then 3box, 2OG-FeII_Oxy_3-nt and MADE1 again (M = 20, 315, 80), on the
-# same pipeline, must each find what a new pipeline finds. It wraps
-# malloc, calloc, realloc and memset with the linker's --wrap.
+# about 7% of nhmmer's time on reads, which take two calls each, and in
+# nearly all of them SSV finds no windows, so nothing reads the scratch.
+# miint/longtarget_scratch_check.c searches with MADE1 and one pipeline,
+# alternating strands: six times a random 150-residue sequence, in which
+# SSV finds no windows, where no call may allocate a block whose size
+# grows with the model or zero the emission array; then six times
+# dna_target.fa, where no call may allocate an optimized profile and each
+# must find the first call's hits on its strand. Then 3box,
+# 2OG-FeII_Oxy_3-nt and MADE1 again (M = 20, 315, 80), on the same
+# pipeline, must each find what a new pipeline finds. It wraps malloc,
+# calloc, realloc and memset with the linker's --wrap.
 check_longtarget_scratch() {
   local name="longtarget-scratch" bin="$PLAIN/longtarget_scratch_check" log="$PLAIN/longtarget_scratch_check.out"
-  local rc nalloc nzero ncall nmodel nother
+  local rc nalloc nzero nprofile ncall nmodel
   if ! echo 'int main(void){return 0;}' | ${CC:-cc} -x c -o /dev/null - $WRAP,--wrap=memset > /dev/null 2>&1; then
     skip "$name" "the linker lacks --wrap"; return
   fi
@@ -321,10 +323,10 @@ check_longtarget_scratch() {
     "$ROOT/testsuite/2OG-FeII_Oxy_3-nt.hmm" "$ROOT/tutorial/MADE1.hmm" > "$log" 2>&1; rc=$?
   case $rc in
     0) pass "$name" ;;
-    1) nalloc=$(grep -c 'allocated the scratch again' "$log"); nzero=$(grep -c 'zeroed the emission array again' "$log")
-       ncall=$(grep -c 'hits differ from call' "$log"); nmodel=$(grep -c 'hits differ from a new pipeline' "$log")
-       nother=$(( $(grep -c '^call ' "$log") - 2 ))
-       fail "$name" "of $nother later calls, $nalloc allocated the scratch again, $nzero zeroed the emission array again, $ncall found other hits; $nmodel of $(grep -c '^model ' "$log") models found other hits than a new pipeline (log: $log)" ;;
+    1) nalloc=$(grep -c 'allocated the scratch' "$log"); nzero=$(grep -c 'zeroed the emission array' "$log")
+       nprofile=$(grep -c 'allocated a profile' "$log"); ncall=$(grep -c 'hits differ from call' "$log")
+       nmodel=$(grep -c 'hits differ from a new pipeline' "$log")
+       fail "$name" "of $(grep -c '^no-window call ' "$log") calls without windows, $nalloc allocated the scratch and $nzero zeroed the emission array; of $(grep -c '^call ' "$log") calls with windows, $nprofile allocated a profile and $ncall found other hits than the first on their strand; $nmodel of $(grep -c '^model ' "$log") models found other hits than a new pipeline (log: $log)" ;;
     *) fail "$name" "premise not met: $(tail -n 1 "$log")" ;;
   esac
 }

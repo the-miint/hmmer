@@ -6,28 +6,33 @@
  * Build: linked with -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=memset, which routes
  * every allocation and memset() HMMER and Easel make through the wrappers below.
  *
- * Searches the first sequence of <seqfile> with the first model of the first <hmmfile>, <ncalls>
- * times, alternating the top strand and its reverse complement, with one pipeline, as nhmmer's
- * serial_loop() searches a target's blocks. Every call after the first must allocate none of
- * p7_Pipeline_LongTarget()'s scratch, and zero none of it. The scratch is what grows with the
- * model:
+ * The first model of the first <hmmfile> searches, with one pipeline, alternating the top strand
+ * and its reverse complement, as nhmmer's serial_loop() searches a target's blocks:
+ *   - <ncalls> times, a random sequence of 150 residues (seed 42), in which SSV finds no windows,
+ *     as in most of a read's calls: no call, the first included, may allocate any of
+ *     p7_Pipeline_LongTarget()'s scratch or zero its emission array;
+ *   - then <ncalls> times, the first sequence of <seqfile>, in which it finds windows: no call may
+ *     allocate an optimized profile, which the function never reads, and each call must find
+ *     exactly the hits the first call on its strand found.
+ * The scratch is what grows with the model:
  *   - the emission array, sizeof(float) * Kp * (M+1) bytes;
  *   - each block of p7_oprofile_Create(M) whose size changes with M: each of its allocations is
  *     compared with the same allocation of p7_oprofile_Create(M+64), whose stripes are all longer.
  * An allocation (malloc; calloc as n * size; realloc as the new size) of one of those sizes counts
- * as one, and a memset() to 0 of the emission array's size as a zeroing.
+ * as one, and a memset() to 0 of the emission array's size as a zeroing. A call finds no windows
+ * if the pipeline's count of residues past SSV (pos_past_msv) doesn't change.
  *
- * Guards, which held before the scratch moved into the pipeline: each call finds exactly the hits
- * the first call on its strand found; and then each <hmmfile>'s first model in turn, searched on
- * both strands with the same pipeline, finds exactly the hits a new pipeline finds.
+ * Guard: then each <hmmfile>'s first model in turn, searched on both strands with the same
+ * pipeline, finds exactly the hits a new pipeline finds.
  *
  * Prints one line per call and per model, then a summary. Exits 0 if all of it holds, 1 if not,
  * 3 if the check couldn't run.
  *
  * Why: each p7_Pipeline_LongTarget() call allocated a profile it never reads and an emission array
- * it zeroes, about 7% of nhmmer's time on reads, which take two calls each. duckdb-miint keeps one
- * pipeline per thread across sequences and models, so the scratch can live in the pipeline; and
- * then a model searched after a larger or a smaller one must still find what it finds alone.
+ * it zeroes, about 7% of nhmmer's time on reads, which take two calls each; and in nearly all of a
+ * read's calls SSV finds no windows, so nothing reads the scratch. duckdb-miint keeps one pipeline
+ * per thread across sequences and models, so a model searched after a larger or a smaller one must
+ * still find what it finds alone.
  */
 #include <p7_config.h>
 
@@ -37,6 +42,7 @@
 
 #include "easel.h"
 #include "esl_alphabet.h"
+#include "esl_random.h"
 #include "esl_sq.h"
 #include "esl_sqio.h"
 
@@ -202,7 +208,8 @@ main(int argc, char **argv)
   MODEL       *models;
   P7_PIPELINE *pli;
   P7_TOPHITS  *th;
-  SIZES        scratch = { NULL, 0, 0 };
+  SIZES        scratch = { NULL, 0, 0 }, profile = { NULL, 0, 0 };
+  ESL_SQ      *rd, *rdrc;
   size_t       emission_size;
   char        *first[2] = { NULL, NULL };
   int          nmodels, ncalls, i, k;
@@ -225,37 +232,74 @@ main(int argc, char **argv)
 
   /* The scratch's sizes for the first model. */
   emission_size = sizeof(float) * abc->Kp * (models[0].om->M + 1);
+  profile_sizes(models[0].om->M, abc, &profile);
   add_size(&scratch, emission_size);
-  profile_sizes(models[0].om->M, abc, &scratch);
-  printf("# %s (M=%d) vs %s (L=%" PRId64 "), %d calls with one pipeline; scratch sizes:", models[0].hmm->name,
-         models[0].om->M, sq->name, sq->n, ncalls);
+  for (i = 0; i < profile.n; i++) add_size(&scratch, profile.v[i]);
+  printf("# %s (M=%d) vs a random sequence (L=150), then %s (L=%" PRId64 "), %d calls each with one pipeline; scratch sizes:",
+         models[0].hmm->name, models[0].om->M, sq->name, sq->n, ncalls);
   for (i = 0; i < scratch.n; i++) printf(" %zu", scratch.v[i]);
   printf(" (the first is the emission array)\n");
 
-  /* The repeated calls. */
+  /* A random target, as a read: uniform residues, seed 42. */
+  {
+    ESL_RANDOMNESS *rng = esl_randomness_Create(42);
+    char            seq[151];
+    for (i = 0; i < 150; i++) seq[i] = "ACGT"[esl_rnd_Roll(rng, 4)];
+    seq[150] = '\0';
+    esl_randomness_Destroy(rng);
+    rd = esl_sq_CreateFrom("random150", seq, NULL, NULL, NULL);
+    if (rd == NULL || esl_sq_Digitize(abc, rd) != eslOK) { fprintf(stderr, "can't make the random target\n"); return 3; }
+    rdrc = esl_sq_CreateDigital(abc);
+    esl_sq_Copy(rd, rdrc);
+    esl_sq_ReverseComplement(rdrc);
+  }
+
+  /* The calls that find no windows, the first on a new pipeline. */
   pli = new_pipeline(&models[0]);
   if (p7_pli_NewModel(pli, models[0].om, bg) != eslOK) { fprintf(stderr, "p7_pli_NewModel() failed\n"); return 3; }
   th = p7_tophits_Create();
   for (k = 1; k <= ncalls; k++)
     {
+      int      bottom = (k % 2 == 0);
+      uint64_t past   = pli->pos_past_msv;
+      int      status, nscratch, nzero;
+
+      start();
+      status = search(pli, &models[0], th, rd, rdrc, bottom);
+      stop();
+      if (status != eslOK) { fprintf(stderr, "no-window call %d failed: status %d\n", k, status); return 3; }
+      if (pli->pos_past_msv != past) { fprintf(stderr, "SSV found windows in the random target, call %d\n", k); return 3; }
+      nscratch = count_in(&allocs, &scratch);
+      nzero    = 0;
+      for (i = 0; i < zeroings.n; i++) if (zeroings.v[i] == emission_size) nzero++;
+      printf("no-window call %d\t%s strand\t%d allocations, %d of the scratch; %d zeroings of the emission array",
+             k, bottom ? "bottom" : "top", allocs.n, nscratch, nzero);
+      if (nscratch > 0) { printf("\tFAIL: allocated the scratch"); nfail++; }
+      if (nzero > 0)    { printf("\tFAIL: zeroed the emission array"); nfail++; }
+      printf("\n");
+    }
+  if (th->N != 0) { fprintf(stderr, "the random target has hits\n"); return 3; }
+
+  /* The calls that find windows, on the same pipeline. */
+  for (k = 1; k <= ncalls; k++)
+    {
       int   bottom = (k % 2 == 0);
-      int   before = th->N, status, nscratch, nzero;
-      char *hits;
+      int      before = th->N, status, nprofile;
+      uint64_t past   = pli->pos_past_msv;
+      char    *hits;
 
       start();
       status = search(pli, &models[0], th, sq, rc, bottom);
       stop();
       if (status != eslOK) { fprintf(stderr, "call %d failed: status %d\n", k, status); return 3; }
-      nscratch = count_in(&allocs, &scratch);
-      nzero    = 0;
-      for (i = 0; i < zeroings.n; i++) if (zeroings.v[i] == emission_size) nzero++;
-      hits = dump(th, before);
+      if (pli->pos_past_msv == past) { fprintf(stderr, "SSV found no windows in %s, call %d\n", sq->name, k); return 3; }
+      nprofile = count_in(&allocs, &profile);
+      hits     = dump(th, before);
 
-      printf("call %d\t%s strand\t%d allocations, %d of the scratch; %d zeroings of the emission array; %d hits",
-             k, bottom ? "bottom" : "top", allocs.n, nscratch, nzero, (int) th->N - before);
+      printf("call %d\t%s strand\t%d allocations, %d of a profile; %d hits",
+             k, bottom ? "bottom" : "top", allocs.n, nprofile, (int) th->N - before);
+      if (nprofile > 0) { printf("\tFAIL: allocated a profile"); nfail++; }
       if (first[bottom] == NULL) { first[bottom] = hits; printf("\n"); continue; }
-      if (nscratch > 0)                     { printf("\tFAIL: allocated the scratch again"); nfail++; }
-      if (nzero > 0)                        { printf("\tFAIL: zeroed the emission array again"); nfail++; }
       if (strcmp(hits, first[bottom]) != 0) { printf("\tFAIL: hits differ from call %d's", bottom ? 2 : 1); nfail++; }
       printf("\n");
       free(hits);
