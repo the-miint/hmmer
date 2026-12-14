@@ -23,20 +23,14 @@
 #include "esl_sqio.h" //!!!!DEBUG
 
 /* Struct used to pass a collection of useful temporary objects around
- * within the LongTarget functions.
- * miint: the pipeline keeps it across p7_Pipeline_LongTarget() calls
- * (pli->lt_objs), made on the first and grown for a larger model.
+ * within the LongTarget functions
  *  */
-typedef struct p7_pipeline_longtarget_objs_s {
-  ESL_SQ           *tmpseq; // - a reused digital sequence object used for p7_alidisplay_Create() call
+typedef struct {
+  ESL_SQ           *tmpseq; // - a new or reused digital sequence object used for p7_alidisplay_Create() call
   P7_BG            *bg;
   float            *scores;
   float            *fwd_emissions_arr;
-  int               allocM;  // fwd_emissions_arr holds Kp * (allocM+1) floats
-  const ESL_ALPHABET *abc;   // the alphabet all of the above were made for
 } P7_PIPELINE_LONGTARGET_OBJS;
-
-static void longtarget_objs_Destroy(P7_PIPELINE_LONGTARGET_OBJS *lt);
 
 
 /*****************************************************************
@@ -112,7 +106,6 @@ p7_pipeline_Create(const ESL_GETOPTS *go, int M_hint, int L_hint, int long_targe
   pli->fwd     = pli->bck = pli->oxf = pli->oxb = NULL;
   pli->r       = NULL;
   pli->ddef    = NULL;
-  pli->lt_objs = NULL;
 
   pli->do_alignment_score_calc = 0;
   pli->long_targets = long_targets;
@@ -307,7 +300,6 @@ p7_pipeline_Destroy(P7_PIPELINE *pli)
   p7_omx_Destroy(pli->bck);
   esl_randomness_Destroy(pli->r);
   p7_domaindef_Destroy(pli->ddef);
-  longtarget_objs_Destroy(pli->lt_objs);
   free(pli);
 }
 /*---------------- end, P7_PIPELINE object ----------------------*/
@@ -1457,89 +1449,6 @@ p7_pli_postSSV_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_BG *bg, P7_TOPHI
 
 
 
-/* longtarget_objs_Get(), longtarget_objs_Destroy()
- *
- * miint: p7_Pipeline_LongTarget()'s scratch lives in the pipeline.
- * Each call allocated it, and zeroed its emission array, which cost
- * nhmmer about 7% of its time on short targets, two calls per read.
- * Now the first call makes it, and a call with a larger model grows
- * the emission array. A call with another alphabet makes it anew.
- *
- * The objects carry nothing from one call to the next:
- * <tmpseq>'s fields are set for each window it shows, and
- * p7_pli_postViterbi_LongTarget() lends it the window's residues and
- * takes them back; <bg>'s frequencies and <scores> are written before
- * they are read; p7_oprofile_GetFwdEmissionArray() writes the same
- * cells of <fwd_emissions_arr> on every call and nothing else writes
- * it, so the cells it never writes stay zero from the allocation
- * (iss #320's uninitialized read).
- *
- * On a failed allocation, Get() returns eslEMEM and leaves the pipeline
- * as it was, or without an emission array, which the next call grows.
- */
-static int
-longtarget_objs_Get(P7_PIPELINE *pli, const P7_OPROFILE *om, const P7_BG *bg, P7_PIPELINE_LONGTARGET_OBJS **ret_lt)
-{
-  P7_PIPELINE_LONGTARGET_OBJS *lt = pli->lt_objs;
-  int                          status;
-
-  if (lt != NULL && lt->abc != om->abc)
-    {
-      longtarget_objs_Destroy(lt);
-      lt = pli->lt_objs = NULL;
-    }
-
-  if (lt == NULL)
-    {
-      ESL_ALLOC(lt, sizeof(P7_PIPELINE_LONGTARGET_OBJS));
-      lt->tmpseq            = NULL;
-      lt->bg                = NULL;
-      lt->scores            = NULL;
-      lt->fwd_emissions_arr = NULL;
-      lt->allocM            = -1;
-      lt->abc               = om->abc;
-      if ((lt->tmpseq = esl_sq_CreateDigital(om->abc)) == NULL) { status = eslEMEM; goto ERROR; }
-      if ((lt->bg     = p7_bg_Clone(bg))               == NULL) { status = eslEMEM; goto ERROR; }
-      ESL_ALLOC(lt->scores, sizeof(float) * om->abc->Kp * 4); //allocation of space to store scores that will be used in p7_oprofile_Update(Fwd|Vit|MSV)EmissionScores
-      pli->lt_objs = lt;
-    }
-
-  if (om->M > lt->allocM)
-    {
-      free(lt->fwd_emissions_arr);
-      lt->fwd_emissions_arr = NULL;
-      lt->allocM            = -1;
-      ESL_ALLOC(lt->fwd_emissions_arr, sizeof(float) *  om->abc->Kp * (om->M+1));
-      memset(lt->fwd_emissions_arr, 0, sizeof(float) *  om->abc->Kp * (om->M+1));
-      // ^^ note on why the memset() is there:
-      // p7_oprofile_GetFwdEmissionsScoreArray() appears problematic.
-      // iss #320 detected use of uninitialized memory and I'm not surprised; probably not the only thing wrong.
-      // the memset() above is added to patch iss #320, but I expect other more subtle problems. See note on the function.
-      // [SRE 2024/0107-h3-iss320]
-      lt->allocM = om->M;
-    }
-
-  *ret_lt = lt;
-  return eslOK;
-
- ERROR:
-  if (lt != pli->lt_objs) longtarget_objs_Destroy(lt);  // a new one, not yet the pipeline's
-  *ret_lt = NULL;
-  return status;
-}
-
-static void
-longtarget_objs_Destroy(P7_PIPELINE_LONGTARGET_OBJS *lt)
-{
-  if (lt == NULL) return;
-  if (lt->tmpseq != NULL) esl_sq_Destroy(lt->tmpseq);
-  if (lt->bg     != NULL) p7_bg_Destroy(lt->bg);
-  free(lt->scores);
-  free(lt->fwd_emissions_arr);
-  free(lt);
-}
-
-
 /* Function:  p7_Pipeline_LongTarget()
  * Synopsis:  Accelerated seq/profile comparison pipeline for long target sequences.
  *
@@ -1615,12 +1524,10 @@ p7_Pipeline_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_SCOREDATA *data,
   P7_HMM_WINDOW    *window;
   FM_SEQDATA        seq_data;
 
-  P7_PIPELINE_LONGTARGET_OBJS *pli_tmp;
+  P7_PIPELINE_LONGTARGET_OBJS *pli_tmp = NULL;
 
   if ((sq && (sq->n == 0)) || (fmf && (fmf->N == 0))) return eslOK;    /* silently skip length 0 seqs; they'd cause us all sorts of weird problems */
 
-
-  if ((status = longtarget_objs_Get(pli, om, bg, &pli_tmp)) != eslOK) return status;
 
   msv_windowlist.windows = NULL;
   vit_windowlist.windows = NULL;
@@ -1649,6 +1556,20 @@ p7_Pipeline_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_SCOREDATA *data,
   /* convert hits to windows, merging neighboring windows
    */
   if ( msv_windowlist.count > 0 ) {
+
+    /* Only a target with windows to search needs these; most short targets have none */
+    ESL_ALLOC(pli_tmp, sizeof(P7_PIPELINE_LONGTARGET_OBJS));
+    pli_tmp->tmpseq = NULL;
+    pli_tmp->bg = p7_bg_Clone(bg);
+    ESL_ALLOC(pli_tmp->scores, sizeof(float) * om->abc->Kp * 4); //allocation of space to store scores that will be used in p7_oprofile_Update(Fwd|Vit|MSV)EmissionScores
+    ESL_ALLOC(pli_tmp->fwd_emissions_arr, sizeof(float) *  om->abc->Kp * (om->M+1));
+
+    memset(pli_tmp->fwd_emissions_arr, 0, sizeof(float) *  om->abc->Kp * (om->M+1));
+    // ^^ note on why the memset() is there:
+    // p7_oprofile_GetFwdEmissionsScoreArray() appears problematic.
+    // iss #320 detected use of uninitialized memory and I'm not surprised; probably not the only thing wrong.
+    // the memset() above is added to patch iss #320, but I expect other more subtle problems. See note on the function.
+    // [SRE 2024/0107-h3-iss320]
 
     /* In scan mode, if it passes the MSV filter, read the rest of the profile */
     if (!fmf && pli->hfp)
@@ -1713,6 +1634,9 @@ p7_Pipeline_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_SCOREDATA *data,
 
   /* Pass each remaining window on to the remaining pipeline */
     if ((status = p7_hmmwindow_init(&vit_windowlist)) != eslOK) goto ERROR;
+    pli_tmp->tmpseq = esl_sq_CreateDigital(om->abc);
+    if (!fmf )
+      free (pli_tmp->tmpseq->dsq);  //this ESL_SQ object is just a container that'll point to a series of other DSQs, so free the one we just created inside the larger SQ object
 
 
     for (i=0; i<msv_windowlist.count; i++){
@@ -1764,16 +1688,36 @@ p7_Pipeline_LongTarget(P7_PIPELINE *pli, P7_OPROFILE *om, P7_SCOREDATA *data,
 
     }
 
+    if (fmf)  free (pli_tmp->tmpseq->dsq);
+
+    pli_tmp->tmpseq->dsq = NULL;  //it's a pointer to a dsq object belonging to another sequence
+
+    esl_sq_Destroy(pli_tmp->tmpseq);
     free (vit_windowlist.windows);
   }
 
   if (msv_windowlist.windows != NULL) free (msv_windowlist.windows);
+
+  if (pli_tmp != NULL) {
+    if (pli_tmp->bg != NULL)     p7_bg_Destroy(pli_tmp->bg);
+    if (pli_tmp->scores != NULL)        free (pli_tmp->scores);
+    if (pli_tmp->fwd_emissions_arr != NULL) free (pli_tmp->fwd_emissions_arr);
+    free(pli_tmp);
+  }
 
   return eslOK;
 
 ERROR:
   if (msv_windowlist.windows != NULL) free (msv_windowlist.windows);
   if (vit_windowlist.windows != NULL) free (vit_windowlist.windows);
+
+  if (pli_tmp != NULL) {
+    if (pli_tmp->tmpseq != NULL) esl_sq_Destroy(pli_tmp->tmpseq);
+    if (pli_tmp->bg != NULL)     p7_bg_Destroy(pli_tmp->bg);
+    if (pli_tmp->scores != NULL)        free (pli_tmp->scores);
+    if (pli_tmp->fwd_emissions_arr != NULL) free (pli_tmp->fwd_emissions_arr);
+    free(pli_tmp);
+  }
 
   return status;
 
