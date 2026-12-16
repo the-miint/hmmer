@@ -3008,6 +3008,108 @@ utest_bad_number(ESL_RANDOMNESS *r, ESL_ALPHABET *abc, int format)
   return (nfail > 0 ? eslFAIL : eslOK);
 }
 
+/* utest_bad_maxl()
+ * miint: MAXL, the longest an instance of a DNA/RNA model is expected
+ * to be, must be a whole number from 1 to 20000000 (p7_MAXL_LIMIT, 20
+ * times upstream's p7_MAXM of 1M; upstream 53e54b1e); in a binary
+ * profile -1, HMMER's "no MAXL", reads too. Anything else must come
+ * back as eslEFORMAT, with no model and a message naming MAXL. nhmmer
+ * sizes its windows by MAXL, and duckdb-miint reads profiles from
+ * users' files. The text parser read it with atoi() and refused only
+ * a value that read as 0: "5x" read as 5, and a negative MAXL or one
+ * past the limit as itself. The binary parser took any int.
+ * Returns eslFAIL, after printing each failing case.
+ */
+static int
+utest_bad_maxl(ESL_RANDOMNESS *r, ESL_ALPHABET *abc, char *tmpfile)
+{
+  char          msg[]     = "bad MAXL unit test failed";
+  char         *badtxt[]  = { "0", "-1", "-3", "xx", "5x", "20000001", "2147483648" };
+  char         *goodtxt[] = { "1", "20000000" };
+  int           badbin[]  = { 0, -3, 20000001 };
+  int           goodbin[] = { -1, 1, 20000000 };
+  int           nbadtxt   = sizeof(badtxt)  / sizeof(badtxt[0]);
+  int           ngoodtxt  = sizeof(goodtxt) / sizeof(goodtxt[0]);
+  int           nbadbin   = sizeof(badbin)  / sizeof(badbin[0]);
+  int           ngoodbin  = sizeof(goodbin) / sizeof(goodbin[0]);
+  int           sentinel  = 1234567;   /* the binary profile's MAXL, found again by its bytes */
+  P7_HMM       *hmm       = NULL;
+  P7_HMM       *new       = NULL;
+  ESL_ALPHABET *newabc    = NULL;
+  P7_HMMFILE   *hfp       = NULL;
+  FILE         *fp        = NULL;
+  char         *s         = NULL;
+  char         *buf       = NULL;
+  char         *line      = NULL;
+  char         *bin       = NULL;
+  char          errbuf[eslERRBUFSIZE];
+  long          n, off, i;
+  int           nfail     = 0;
+  int           j, v, good, status;
+
+  if (p7_hmm_Sample(r, 20, abc, &hmm)       != eslOK) esl_fatal(msg);
+  hmm->max_length = 426;
+  if (p7_hmmfile_WriteToString(&s, -1, hmm) != eslOK) esl_fatal(msg);
+
+  /* Text: the MAXL line rewritten. */
+  for (j = 0; j < nbadtxt + ngoodtxt; j++)
+    {
+      good = (j >= nbadtxt);
+      if (esl_sprintf(&line, "MAXL  %s", good ? goodtxt[j-nbadtxt] : badtxt[j]) != eslOK) esl_fatal(msg);
+      buf    = replace_header_line(s, "MAXL", line);
+      status = read_first(buf, &newabc, &new, errbuf);
+      if (good && (status != eslOK || new->max_length != atoi(goodtxt[j-nbadtxt])))
+        { fprintf(stderr, "FAIL %s: text \"%s\": status %d, MAXL %d, message \"%s\"; wanted it read\n", msg, line, status, new ? new->max_length : 0, errbuf); nfail++; }
+      if (! good && (status != eslEFORMAT || new != NULL || strstr(errbuf, "MAXL") == NULL))
+        { fprintf(stderr, "FAIL %s: text \"%s\": status %d, %s, message \"%s\"; wanted eslEFORMAT naming MAXL\n", msg, line, status, new ? "a model" : "no model", errbuf); nfail++; }
+      p7_hmm_Destroy(new);  new    = NULL;
+      esl_alphabet_Destroy(newabc); newabc = NULL;
+      free(buf); free(line);
+    }
+
+  /* Binary: the profile written with MAXL <sentinel>, whose bytes are then overwritten. */
+  hmm->max_length = sentinel;
+  if ((fp = fopen(tmpfile, "w"))                                      == NULL)  esl_fatal(msg);
+  if (p7_hmmfile_WriteBinary(fp, -1, hmm)                             != eslOK) esl_fatal(msg);
+  fclose(fp);
+  if ((fp = fopen(tmpfile, "rb"))                                     == NULL)  esl_fatal(msg);
+  if (fseek(fp, 0, SEEK_END) != 0 || (n = ftell(fp)) <= 0)                      esl_fatal(msg);
+  rewind(fp);
+  if ((bin = malloc(n))                                               == NULL)  esl_fatal(msg);
+  if (fread(bin, 1, n, fp)                                            != (size_t) n) esl_fatal(msg);
+  fclose(fp);
+  for (off = -1, i = 0; i + (long) sizeof(int) <= n; i++)
+    if (memcmp(bin + i, &sentinel, sizeof(int)) == 0)
+      { if (off != -1) esl_fatal("%s: MAXL's bytes occur twice in the binary profile", msg); off = i; }
+  if (off == -1) esl_fatal("%s: MAXL's bytes aren't in the binary profile", msg);
+
+  for (j = 0; j < nbadbin + ngoodbin; j++)
+    {
+      good = (j >= nbadbin);
+      v    = good ? goodbin[j-nbadbin] : badbin[j];
+      memcpy(bin + off, &v, sizeof(int));
+      if ((fp = fopen(tmpfile, "wb"))                                 == NULL)  esl_fatal(msg);
+      if (fwrite(bin, 1, n, fp)                                       != (size_t) n) esl_fatal(msg);
+      fclose(fp);
+      if (p7_hmmfile_Open(tmpfile, NULL, &hfp, errbuf)                != eslOK) esl_fatal(msg);
+      status = p7_hmmfile_Read(hfp, &newabc, &new);
+      strcpy(errbuf, hfp->errbuf);
+      p7_hmmfile_Close(hfp);
+      if (good && (status != eslOK || new->max_length != v))
+        { fprintf(stderr, "FAIL %s: binary MAXL %d: status %d, MAXL %d, message \"%s\"; wanted it read\n", msg, v, status, new ? new->max_length : 0, errbuf); nfail++; }
+      if (! good && (status != eslEFORMAT || new != NULL || strstr(errbuf, "MAXL") == NULL))
+        { fprintf(stderr, "FAIL %s: binary MAXL %d: status %d, %s, message \"%s\"; wanted eslEFORMAT naming MAXL\n", msg, v, status, new ? "a model" : "no model", errbuf); nfail++; }
+      p7_hmm_Destroy(new);  new    = NULL;
+      esl_alphabet_Destroy(newabc); newabc = NULL;
+    }
+
+  if (nfail > 0) fprintf(stderr, "%s: %d case(s) wrong; see above\n", msg, nfail);
+  free(bin);
+  free(s);
+  p7_hmm_Destroy(hmm);
+  return (nfail > 0 ? eslFAIL : eslOK);
+}
+
 /* utest_bad_h2_number()
  * miint: the same for a HMMER2.0 profile. Its cutoffs are read with
  * atof(), and its scores (NULE, the begin line, match emissions,
@@ -3203,6 +3305,7 @@ main(int argc, char **argv)
   if (utest_bad_h2_number(r, aa_abc, tmpfile)       != eslOK) nfail++;
   if (utest_bad_h2_number(r, nt_abc, tmpfile)       != eslOK) nfail++;
   if (utest_dice_alphabet(r, tmpfile)               != eslOK) nfail++;
+  if (utest_bad_maxl     (r, nt_abc, tmpfile)       != eslOK) nfail++;
 
   /* Protein HMMs */
   p7_hmm_Sample(r, M, aa_abc, &hmm);

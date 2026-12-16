@@ -10,6 +10,13 @@
 
 #include "hmmer.h"
 
+#ifdef p7GMX_TESTDRIVE
+/* miint: in the test driver, this file's functions reallocate through the unit tests' utest_realloc(),
+ * which can fail a chosen call. */
+static void *utest_realloc(void *p, size_t size);
+#define realloc(p, size) utest_realloc((p), (size))
+#endif
+
 /*****************************************************************
  *= 1. The <P7_GMX> object.
  *****************************************************************/
@@ -456,6 +463,128 @@ utest_Compare(ESL_RANDOMNESS *r, P7_PROFILE *gm, P7_BG *bg, int L, float toleran
   free(dsq);
 }
 
+#undef realloc                  /* utest_realloc() calls the real one */
+#include <string.h>
+
+static int utest_nrealloc        = 0;      /* reallocations so far, since a test last set it to 0 */
+static int utest_realloc_fail_at = 0;      /* which one fails, counting from 1; 0: none */
+static int utest_realloc_moves   = FALSE;  /* does every other call move the block? */
+
+/* miint: this file's realloc() in the test driver (see the top of the file). It fails the
+ * <utest_realloc_fail_at>'th call. With <utest_realloc_moves>, every other call moves the block, as
+ * realloc() is free to do, so a pointer still into the old block points at freed memory, which a test
+ * can detect. Only utest_GrowTo_failure() sets it: moving utest_GrowTo()'s 8.6G matrix would need twice
+ * that.
+ */
+static void *
+utest_realloc(void *p, size_t size)
+{
+  void *q;
+
+  if (++utest_nrealloc == utest_realloc_fail_at) return NULL;
+  if ((p = realloc(p, size)) == NULL) return NULL;
+  if (! utest_realloc_moves)          return p;
+  if ((q = malloc(size))     == NULL) return p;
+  memcpy(q, p, size);
+  free(p);
+  return q;
+}
+
+/* miint: do <gx>'s valid row pointers lie where p7_gmx_GrowTo() puts them, each row in its main
+ * matrix at that row's offset?
+ */
+static int
+gmx_is_consistent(const P7_GMX *gx)
+{
+  int i;
+
+  if (gx->validR < 1 || gx->validR > gx->allocR)                      return FALSE;
+  if ((uint64_t) gx->validR * (uint64_t) gx->allocW > gx->ncells)     return FALSE;
+  for (i = 0; i < gx->validR; i++)
+    if (gx->dp[i] != gx->dp_mem + (ptrdiff_t) i * (ptrdiff_t) gx->allocW * (ptrdiff_t) p7G_NSCELLS) return FALSE;
+  return TRUE;
+}
+
+/* utest_GrowTo_failure()
+ * miint: a p7_gmx_GrowTo() that fails must leave a matrix that can be grown again and used, as
+ * p7_omx_utest's test of the same name asks of p7_omx_GrowTo().
+ *
+ * Each case starts from a matrix for a small model and sequence, used once, and asks for one big
+ * enough for a bigger model and sequence: that reallocates the main matrix, the X rows and the row
+ * pointers, in that order. Case k fails the k'th reallocation, and must return eslEMEM. Then the same
+ * matrix is grown to the small size, and then the big one. Each time its row pointers must lie inside
+ * it, and the generic Forward must give the score it gives on a new matrix.
+ *
+ * Prints each failure; returns how many there were.
+ */
+static int
+utest_GrowTo_failure(ESL_RANDOMNESS *r, ESL_ALPHABET *abc, P7_BG *bg)
+{
+  char        *msg  = "p7_gmx GrowTo failure unit test: setup failed";
+  int          M[2] = { 20, 145 };
+  int          L[2] = { 30, 200 };
+  P7_HMM      *hmm[2];
+  P7_PROFILE  *gm[2];
+  ESL_DSQ     *dsq[2];
+  float        new_sc[2];
+  float        sc;
+  P7_GMX      *gx;
+  int          nrealloc;
+  int          k, s, status;
+  int          nfail = 0;
+
+  for (s = 0; s < 2; s++)
+    {
+      if (p7_hmm_Sample(r, M[s], abc, &hmm[s])                       != eslOK) esl_fatal(msg);
+      if ((gm[s] = p7_profile_Create(M[s], abc))                     == NULL)  esl_fatal(msg);
+      if (p7_ProfileConfig(hmm[s], bg, gm[s], L[s], p7_UNILOCAL)     != eslOK) esl_fatal(msg);
+      if ((dsq[s] = malloc(sizeof(ESL_DSQ) * (L[s]+2)))              == NULL)  esl_fatal(msg);
+      if (esl_rsq_xfIID(r, bg->f, abc->K, L[s], dsq[s])              != eslOK) esl_fatal(msg);
+      if ((gx = p7_gmx_Create(M[s], L[s]))                           == NULL)  esl_fatal(msg);
+      if (p7_GForward(dsq[s], L[s], gm[s], gx, &new_sc[s])           != eslOK) esl_fatal(msg);
+      p7_gmx_Destroy(gx);
+    }
+
+  esl_exception_SetHandler(&esl_nonfatal_handler);   /* the cases make reallocations fail */
+  utest_realloc_moves = TRUE;
+
+  /* How many reallocations does growing the small matrix to the big size make? */
+  if ((gx = p7_gmx_Create(M[0], L[0])) == NULL) esl_fatal(msg);
+  utest_nrealloc = 0;
+  if (p7_gmx_GrowTo(gx, M[1], L[1]) != eslOK) esl_fatal(msg);
+  nrealloc = utest_nrealloc;
+  p7_gmx_Destroy(gx);
+
+  for (k = 1; k <= nrealloc; k++)
+    {
+      if ((gx = p7_gmx_Create(M[0], L[0]))           == NULL)  esl_fatal(msg);
+      if (p7_GForward(dsq[0], L[0], gm[0], gx, &sc) != eslOK) esl_fatal(msg);
+
+      utest_nrealloc        = 0;
+      utest_realloc_fail_at = k;
+      status = p7_gmx_GrowTo(gx, M[1], L[1]);
+      utest_realloc_fail_at = 0;
+      if (status != eslEMEM)
+        { printf("FAIL gmx GrowTo case %d of %d: returned %d, not eslEMEM\n", k, nrealloc, status); nfail++; }
+
+      for (s = 0; s < 2; s++)
+        {
+          if ((status = p7_gmx_GrowTo(gx, M[s], L[s])) != eslOK)
+            { printf("FAIL gmx GrowTo case %d of %d: growing it then to M=%d L=%d returned %d\n", k, nrealloc, M[s], L[s], status); nfail++; break; }
+          if (! gmx_is_consistent(gx))
+            { printf("FAIL gmx GrowTo case %d of %d: grown then to M=%d L=%d, its row pointers aren't into its own memory\n", k, nrealloc, M[s], L[s]); nfail++; continue; }
+          if ((status = p7_GForward(dsq[s], L[s], gm[s], gx, &sc)) != eslOK || sc != new_sc[s])
+            { printf("FAIL gmx GrowTo case %d of %d: grown then to M=%d L=%d, Forward returned %d, score %g, not %g\n", k, nrealloc, M[s], L[s], status, sc, new_sc[s]); nfail++; }
+        }
+      p7_gmx_Destroy(gx);
+    }
+
+  utest_realloc_moves = FALSE;
+  esl_exception_ResetDefaultHandler();
+  for (s = 0; s < 2; s++) { p7_profile_Destroy(gm[s]); p7_hmm_Destroy(hmm[s]); free(dsq[s]); }
+  return nfail;
+}
+
 #endif /*p7GMX_TESTDRIVE*/
 /*------------------- end, unit tests ---------------------------*/
 
@@ -505,6 +634,7 @@ main(int argc, char **argv)
   int             M    = esl_opt_GetInteger(go, "-M");
   int             L    = esl_opt_GetInteger(go, "-L");
   float           tol  = esl_opt_GetReal   (go, "-t");
+  int             nfail = 0;   /* miint: tests that report rather than exit */
 
   p7_FLogsumInit();
 
@@ -515,6 +645,7 @@ main(int argc, char **argv)
 
   utest_GrowTo();
   utest_Compare(r, gm, bg, L, tol);
+  nfail += utest_GrowTo_failure(r, abc, bg);   /* miint */
 
   esl_getopts_Destroy(go);
   esl_randomness_Destroy(r);
@@ -522,6 +653,7 @@ main(int argc, char **argv)
   p7_bg_Destroy(bg);
   p7_hmm_Destroy(hmm);
   p7_profile_Destroy(gm);
+  if (nfail) esl_fatal("p7_gmx unit tests: %d failed", nfail);
   return eslOK;
 }
 #endif /*p7GMX_TESTDRIVE*/
