@@ -88,6 +88,7 @@ In an existing clone, run `git submodule update --init`.
 | `a2d6b3ab` | upstream `53e54b1e` | `p7_MAXM` rises from 100000 to 1M. `p7_MAXL_LIMIT` (20 × `p7_MAXM`) bounds MAXL: the text parser reads it as a whole number from 1 to that, where `atoi()` read `5x` as 5 and a negative MAXL, or one past the limit, as itself; the binary and MSV-file readers take -1 or that range. `p7_Builder_MaxLength()`'s length bound becomes `MIN(20M, MAX(2M, 100000))`, as before for M up to 50000. Its `p7_builder.c` hunks are applied to `src/p7_maxlength.c`, where `fbc76f80` moved the function. | `utest_bad_maxl`: 8 of its 10 refusals read before (text -1, -3, 5x, 20000001 and 2147483648; binary 0, -3 and 20000001). Upstream's `utest_bad_M` follows `p7_MAXM`. |
 | `3ceaa90b` | upstream `55df28b6` (#359's follow-up) | `p7_gmx_GrowTo()` sets `validR` to 0 on an error, as `9a91cb26` does in `p7_omx_GrowTo()`. duckdb-miint's searches don't use the generic matrix. `p7_alidisplay_Create()` sets every pointer to NULL before its first error exit and frees through `p7_alidisplay_Destroy()`, upstream's way of fixing what `5529c973` fixed. | `utest_GrowTo_failure` (generic): 2 of its 3 cases failed before. `alloc-failure` and `alloc-failure-asan` for the display. |
 | `4345bf7d` | upstream `abb1a37e` (#363's follow-up) | The fix `1c51fcee` made, in upstream's lines: the conflict is resolved to them, keeping `147d67a4`'s check of `p7_hmmwindow_init()`, so only comments change. | `alloc-failure` and `alloc-failure-asan`, the long-target pair. |
+| `ac5c8f4e` | miint (tool only) | `oracle_nhmmer` settles each profile before its search, as duckdb-miint's search does, unless `--nonull2` is given (see "`oracle_nhmmer`" below): nhmmer's profile otherwise carries state from one window to the next. | On 600 MADE1 copies, 115 of 1220 rows move in their last float bits; `oracle_check.sh` still agrees with `nhmmer --cpu 0` on all 28 cases. |
 
 Housekeeping commits sit among them: `.gitignore` entries, a refactor of the parser tests' shared must-fail check
 into `expect_eformat()`, this README, and a submodule bump for the Easel README.
@@ -201,10 +202,11 @@ implementation with POSIX threads on.
   `HAVE_FLUSH_ZERO_MODE` or `HAVE_DENORMALS_ZERO_MODE` by hand turns them back on. Don't build the oracle with
   `-ffast-math` or `-Ofast`: with those, gcc (and some clang versions) link `crtfastmath.o`, which turns FTZ/DAZ
   on before `main()`.
-- **A target's scores and domains do not depend on threads or target order.** `--seed` defaults to 42. With a
-  nonzero seed, the pipeline resets its RNG to that seed before each stochastic trace ensemble
+- **In `hmmsearch`, a target's scores and domains do not depend on threads or target order.** `--seed` defaults
+  to 42. With a nonzero seed, the pipeline resets its RNG to that seed before each stochastic trace ensemble
   (`region_trace_ensemble()`, `src/p7_domaindef.c`). So a target's domains depend neither on `--cpu` nor on the
-  targets searched before it. `--seed 0` turns the reset off, and results are then not reproducible.
+  targets searched before it. `--seed 0` turns the reset off, and results are then not reproducible. `nhmmer`'s
+  values do depend on the windows searched before, in their last bits (see "`oracle_nhmmer`").
 - **The expected values are x86-64 values.** x86-64's baseline instruction set has no fused multiply-add, so
   there HMMER computes without one. On arm64 the compiler fuses multiply-adds, and HMMER's results move: up to
   0.0064 bits in a score on `oracle_hmmsearch`'s fixtures. Built with `-ffp-contract=off`, the arm64 oracle
@@ -244,7 +246,7 @@ cc -O2 -Wall -Isrc -Ieasel -o oracle_nhmmer miint/oracle_nhmmer.c \
 ./oracle_nhmmer tutorial/MADE1.hmm tutorial/dna_target.fa
 ```
 
-At `2d1eee90`, `1c51fcee` and `4345bf7d` it agrees with `nhmmer --cpu 0` from the same build at the precision `nhmmer` prints, on every
+At `2d1eee90`, `1c51fcee`, `4345bf7d` and `ac5c8f4e` it agrees with `nhmmer --cpu 0` from the same build at the precision `nhmmer` prints, on every
 `--tblout` field but the description and on every field of the main output's hit annotation lines (inclusion and
 the mean posterior among them), on 28 cases:
 - `MADE1` against `dna_target.fa`, with and without the model's MAXL line;
@@ -252,6 +254,20 @@ the mean posterior among them), on 28 cases:
   sequence;
 - Rfam's 5S model against three bacterial genomes;
 - every search option duckdb-miint offers, as its `nhmmer` flag.
+
+**It settles each profile first, which `nhmmer` doesn't.** `nhmmer`'s profile carries state from one window to the
+next. To define a domain, the long-target pipeline rescales the profile's Forward emissions to the domain's
+composition and then reverts them, recomputing them from the emission probabilities it took at the start of its call
+(`reparameterize_model()`, `src/p7_domaindef.c`). The round trip moves a few emissions by an ULP or two, once (12 of
+MADE1's 1440), and then leaves them: every one of Rfam 15.1's 4227 models reaches that fixed point within two
+reverts. So `nhmmer` searches a model's windows up to its first domain definition with the profile as built and the
+rest with the settled one, and a hit's last bits depend on the windows searched before it (in a threaded run, by the
+same mechanism, on which blocks each worker took first). duckdb-miint searches blocks in any order, so it settles
+each profile before the search, reverting as the pipeline does until a revert changes nothing, and since `ac5c8f4e`
+the oracle does too, except under `--nonull2`, where `nhmmer` never rescales. Its rows then differ from `nhmmer --cpu
+0`'s at full precision only in the call in which `nhmmer` first defines a domain: on the 600 copies, 115 of 1220
+rows, by up to 23 float ULPs in the bias, 18 in the mean posterior and 2 in the score, with the same positions,
+envelopes and inclusion.
 
 A hit's values at full precision depend on where the windows fall. On the 600 copies after the 100 kb sequence,
 95 of the 1220 hits differ in their last float bits between `--block_length 50000` and the default, and their
