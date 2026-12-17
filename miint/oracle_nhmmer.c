@@ -22,6 +22,18 @@
  *     RemoveDuplicates(), SortBySortkey(), Threshold().
  * impl_Init() is left out, as in oracle_hmmsearch: in the fork it sets nothing.
  *
+ * One difference from nhmmer: each profile is settled before its search (settle(), below), as
+ * duckdb-miint's search settles it, unless --nonull2 is given. nhmmer's profile carries state from
+ * one window to the next: to define a domain, the pipeline rescales the profile's Forward emissions
+ * to the domain's composition and then reverts them, recomputing them from the emission
+ * probabilities it took at the start of its call (p7_domaindef.c, reparameterize_model()). The
+ * round trip moves a few emissions by an ULP or two, once, and then leaves them. So nhmmer searches
+ * a model's windows up to its first domain definition with the profile as built, and the rest with
+ * the other, and a hit's last bits depend on which windows came before it. duckdb-miint searches
+ * blocks in any order, so it searches every window with the settled profile, and so does this
+ * oracle. Its rows differ from nhmmer --cpu 0's at full precision only in the call in which nhmmer
+ * first defines a domain, and agree at the precision nhmmer prints.
+ *
  * Output, to stdout: a header line, then one TSV row per reported hit. Columns, in order:
  *   hmm_name hmm_accession read_id bit_score bias log_pvalue pvalue evalue included
  *   mean_posterior hmm_start hmm_stop position stop_position envelope_position
@@ -175,6 +187,39 @@ search_targets(P7_PIPELINE *pli, P7_OPROFILE *om, P7_SCOREDATA *scoredata, P7_BG
   return wstatus;
 }
 
+/* The reverts settle() tries before it gives up; every Rfam 15.1 model settles within two. */
+#define MAX_SETTLE_ROUNDS 10
+
+/* Puts <om>'s Forward emissions into the state the long-target pipeline's reverts leave them in:
+ * reverts as reparameterize_model() reverts (A = p7_oprofile_GetFwdEmissionArray() into a zeroed
+ * array, as the pipeline zeroes its own, then p7_oprofile_UpdateFwdEmissionScores()), with <bg>
+ * holding the background the search's holds, until a revert changes nothing. */
+static void
+settle(P7_OPROFILE *om, P7_BG *bg)
+{
+  size_t  cells     = (size_t) om->abc->Kp * (om->M + 1);
+  float  *emissions = calloc(cells, sizeof(float));
+  float  *next      = malloc(cells * sizeof(float));
+  float  *scores    = malloc(sizeof(float) * om->abc->Kp * 4);
+  float  *swap;
+  int     round;
+
+  if (emissions == NULL || next == NULL || scores == NULL) die("out of memory", NULL);
+  p7_oprofile_GetFwdEmissionArray(om, bg, emissions);
+  for (round = 1; ; round++)
+    {
+      p7_oprofile_UpdateFwdEmissionScores(om, bg, emissions, scores);
+      memset(next, 0, cells * sizeof(float));
+      p7_oprofile_GetFwdEmissionArray(om, bg, next);
+      if (memcmp(next, emissions, cells * sizeof(float)) == 0) break;
+      if (round == MAX_SETTLE_ROUNDS) die("the profile doesn't settle", om->name);
+      swap = emissions; emissions = next; next = swap;
+    }
+  free(emissions);
+  free(next);
+  free(scores);
+}
+
 static void
 print_header(void)
 {
@@ -279,6 +324,10 @@ main(int argc, char **argv)
       pli->block_length = esl_opt_IsUsed(go, "--block_length") ? esl_opt_GetInteger(go, "--block_length")
                                                                 : NHMMER_MAX_RESIDUE_COUNT;
       sd_search = p7_hmm_ScoreDataClone(scoredata, om->abc->Kp);
+      /* The rest of the score data from the profile as built, as the pipeline completes it in its
+       * first call with windows, before any domain definition; then the profile settled. */
+      if (p7_hmm_ScoreDataComputeRest(om_search, sd_search) != eslOK) die("p7_hmm_ScoreDataComputeRest failed", NULL);
+      if (! esl_opt_GetBoolean(go, "--nonull2")) settle(om_search, bg);
 
       if (esl_sqfile_Position(sqfp, 0) != eslOK) die("can't rewind the sequence file", NULL);
       status = search_targets(pli, om_search, sd_search, bg, th, sqfp, &lens);
