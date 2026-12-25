@@ -89,6 +89,7 @@ In an existing clone, run `git submodule update --init`.
 | `3ceaa90b` | upstream `55df28b6` (#359's follow-up) | `p7_gmx_GrowTo()` sets `validR` to 0 on an error, as `9a91cb26` does in `p7_omx_GrowTo()`. duckdb-miint's searches don't use the generic matrix. `p7_alidisplay_Create()` sets every pointer to NULL before its first error exit and frees through `p7_alidisplay_Destroy()`, upstream's way of fixing what `5529c973` fixed. | `utest_GrowTo_failure` (generic): 2 of its 3 cases failed before. `alloc-failure` and `alloc-failure-asan` for the display. |
 | `4345bf7d` | upstream `abb1a37e` (#363's follow-up) | The fix `1c51fcee` made, in upstream's lines: the conflict is resolved to them, keeping `147d67a4`'s check of `p7_hmmwindow_init()`, so only comments change. | `alloc-failure` and `alloc-failure-asan`, the long-target pair. |
 | `ac5c8f4e` | miint (tool only) | `oracle_nhmmer` settles each profile before its search, as duckdb-miint's search does, unless `--nonull2` is given (see "`oracle_nhmmer`" below): nhmmer's profile otherwise carries state from one window to the next. | On 600 MADE1 copies, 115 of 1220 rows move in their last float bits; `oracle_check.sh` still agrees with `nhmmer --cpu 0` on all 28 cases. |
+| `fd58106c` | miint (tool only) | `miint/oracle_hmmbuild.c`, duckdb-miint's parity oracle for building models (see "`oracle_hmmbuild`" below). | Its model files equal `hmmbuild`'s on 52 runs, below. |
 
 Housekeeping commits sit among them: `.gitignore` entries, a refactor of the parser tests' shared must-fail check
 into `expect_eformat()`, this README, and a submodule bump for the Easel README.
@@ -273,3 +274,32 @@ A hit's values at full precision depend on where the windows fall. On the 600 co
 95 of the 1220 hits differ in their last float bits between `--block_length 50000` and the default, and their
 printed values agree. So duckdb-miint compares against the oracle run with the block length the search used. N
 does not depend on it: it is the residues searched, once per strand.
+
+### `oracle_hmmbuild`
+
+`hmmbuild` writes each model as text, which rounds every probability. `miint/oracle_hmmbuild.c` runs `hmmbuild`'s
+serial path (`main()`, `usual_master()` and `serial_loop()`, as `--cpu 0` runs them) with `hmmbuild`'s own option
+rows but `-o`, `-O`, `--cpu`, `--mpi` and `--stall`. It writes each model as `hmmbuild` does, and prints the
+model's columns as duckdb-miint's `read_hmm` would read them, each real at `%.9g`: every one is a float, which nine
+significant digits read back exactly. The tests of duckdb-miint's `build_hmm` take their expected values from it.
+Build it as `oracle_hmmsearch`:
+
+```sh
+cc -O2 -Wall -Isrc -Ieasel -o oracle_hmmbuild miint/oracle_hmmbuild.c \
+  src/libhmmer.a easel/libeasel.a libdivsufsort/libdivsufsort.a -lpthread -lm
+./oracle_hmmbuild --amino -n globins4 globins4.hmm tutorial/globins4.sto
+```
+
+At `fd58106c` its model files equal `hmmbuild`'s from the same build, byte for byte but the `DATE` line, on the 52
+runs of duckdb-miint's `data/hmmer/make_hmmbuild_expected.sh`: the tutorial's four alignments as aligned FASTA, fn3
+reversed, one-sequence alignments (protein, protein with degenerate residues, DNA), fragments, missing data at
+sequence ends, lower case and every gap character, an all-gap column, DNA with `U` and RNA, and each `hmmbuild`
+option duckdb-miint offers. Its rows equal `read_hmm` of `hmmbuild`'s files at the precision `hmmbuild` prints.
+duckdb-miint refuses `--eset 0`, which it would otherwise offer: `hmmbuild` writes that model's `EFFN 0.000000`,
+and HMMER's own parser refuses it (it takes only EFFN > 0), so `hmmsearch` can't read the file.
+
+**Under `--singlemx`, `hmmbuild` changes many-sequence models too.** `p7_builder_LoadScoreSystem()` stores the gap
+probabilities in the builder, the alphabet's defaults (0.02 and 0.4 for protein, 0.03125 and 0.75 for DNA and
+RNA) when `--popen` and `--pextend` are not given. `serial_loop()` then overwrites the transitions of every model
+built from more than one sequence with them (`apply_fixed_gap_params()`), as `--popen 0.02 --pextend 0.4` would:
+on globins4 the two files are identical. The oracle does as `hmmbuild` does.
