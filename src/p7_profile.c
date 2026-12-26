@@ -63,15 +63,18 @@ p7_profile_Create(int allocM, const ESL_ALPHABET *abc)
   gm->mm        = NULL;
   gm->cs        = NULL;
   gm->consensus = NULL;
+  gm->name      = NULL;
+  gm->acc       = NULL;
+  gm->desc      = NULL;
 
   /* level 1 */
   ESL_ALLOC(gm->tsc,       sizeof(float)   * allocM * p7P_NTRANS); 
   ESL_ALLOC(gm->rsc,       sizeof(float *) * abc->Kp);
+  gm->rsc[0] = NULL;
   ESL_ALLOC(gm->rf,        sizeof(char)    * (allocM+2)); /* yes, +2: each is (0)1..M, +trailing \0  */
   ESL_ALLOC(gm->mm,        sizeof(char)    * (allocM+2));
   ESL_ALLOC(gm->cs,        sizeof(char)    * (allocM+2));
   ESL_ALLOC(gm->consensus, sizeof(char)    * (allocM+2));
-  gm->rsc[0] = NULL;
   
   /* level 2 */
   ESL_ALLOC(gm->rsc[0], sizeof(float) * abc->Kp * (allocM+1) * p7P_NR);
@@ -110,9 +113,6 @@ p7_profile_Create(int allocM, const ESL_ALPHABET *abc)
   gm->offs[p7_FOFFSET] = -1;
   gm->offs[p7_POFFSET] = -1;
 
-  gm->name             = NULL;
-  gm->acc              = NULL;
-  gm->desc             = NULL;
   gm->rf[0]            = 0;     /* RF line is optional annotation; this flags that it's not set yet */
   gm->mm[0]            = 0;     /* likewise for MM annotation line */
   gm->cs[0]            = 0;     /* likewise for CS annotation line */
