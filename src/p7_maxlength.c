@@ -143,11 +143,11 @@ p7_Builder_MaxLength (P7_HMM *hmm, double emit_thresh)
 
   //    double I[model_len+1][2], M[model_len+1][2], D[model_len+1][2]; //2 columns for each way of ending a subpath
   ESL_ALLOC(I, (model_len+1) * sizeof(double*)); 
+  for (i = 0; i <= model_len; i++) I[i] = NULL;
   ESL_ALLOC(M, (model_len+1) * sizeof(double*)); 
+  for (i = 0; i <= model_len; i++) M[i] = NULL;
   ESL_ALLOC(D, (model_len+1) * sizeof(double*)); 
-  for (i = 0; i <= model_len; i++) {
-    I[i] = M[i] = D[i] = NULL; 
-  }
+  for (i = 0; i <= model_len; i++) D[i] = NULL;
   for (i=0; i <= model_len; i++) {
     ESL_ALLOC(I[i], 2 * sizeof(double));
     ESL_ALLOC(M[i], 2 * sizeof(double));
