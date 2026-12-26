@@ -52,7 +52,13 @@ build() { # dir configure-args...
 # reaches: nhmmer's long-target search (both SIMD copies of its
 # filters, as miint builds either), the score data it needs, and
 # p7_Builder_MaxLength(), which miint calls for a model without MAXL.
-#   <file>:<function>
+# Then the model builder: its entry points, the steps in p7_builder.c,
+# and the functions on its path that dropped a status (Easel's among
+# them: easel/ is in this tree). A third field names calls whose status
+# must be checked in that function only: the reader drops
+# p7_hmm_SetName()'s on purpose, and duckdb-miint sees the exception it
+# raises (ThrowIfReadFailed()).
+#   <file>:<function>[:<call>,<call>...]
 AUDIT_FUNCS="
 src/p7_domaindef.c:reparameterize_model
 src/p7_domaindef.c:rescore_isolated_domain
@@ -79,26 +85,46 @@ src/p7_scoredata.c:p7_hmm_ScoreDataCreate
 src/p7_scoredata.c:scoredata_GetSSVScoreArrays
 src/p7_scoredata.c:p7_hmm_ScoreDataComputeRest
 src/p7_maxlength.c:p7_Builder_MaxLength
+src/p7_builder.c:p7_builder_Create
+src/p7_builder.c:p7_builder_LoadScoreSystem
+src/p7_builder.c:p7_Builder
+src/p7_builder.c:p7_SingleBuilder
+src/p7_builder.c:validate_msa
+src/p7_builder.c:relative_weights
+src/p7_builder.c:build_model
+src/p7_builder.c:effective_seqnumber
+src/p7_builder.c:parameterize
+src/p7_builder.c:annotate:p7_hmm_SetName
+src/p7_builder.c:calibrate
+src/p7_hmm.c:p7_hmm_Create:p7_hmm_CreateBody
+src/seqmodel.c:p7_Seqmodel:p7_hmm_SetName,p7_hmm_AppendComlog,p7_hmm_SetCtime
+easel/esl_msaweight.c:esl_msaweight_GSC:esl_tree_SetCladesizes
+easel/esl_msaweight.c:esl_msaweight_PB_adv:consensus_by_sample
 "
 # Calls whose status must be checked; a bare statement (indented, unlike
-# the function's own definition) drops it. reparameterize_model() can
-# only fail when given a sequence (sq). p7_hmmwindow_new() returns NULL
-# when it can't grow the list.
+# the function's own definition) drops it, alone or as the whole body of
+# an if or else ("if (x) f(y);"). reparameterize_model() can only fail
+# when given a sequence (sq). p7_hmmwindow_new() returns NULL when it
+# can't grow the list.
 AUDIT_MUST_CHECK='^[[:space:]]+(p7_tophits_CreateNextHit[[:space:]]*\(|reparameterize_model[[:space:]]*\([^)]*[(,][[:space:]]*sq[[:space:]]*,'
 AUDIT_MUST_CHECK+='|p7_omx_GrowTo[[:space:]]*\(|p7_bg_FilterScore[[:space:]]*\(|p7_hmmwindow_init[[:space:]]*\(|p7_hmmwindow_new[[:space:]]*\('
 AUDIT_MUST_CHECK+='|p7_SSVFilter_longtarget[[:space:]]*\(|p7_ViterbiFilter_longtarget[[:space:]]*\(|scoredata_GetSSVScoreArrays[[:space:]]*\('
 AUDIT_MUST_CHECK+='|p7_hmm_ScoreDataComputeRest[[:space:]]*\()'
+AUDIT_GUARD='((else[[:space:]]+)?if[[:space:]]*\(.*\)[[:space:]]*|else[[:space:]]+)?'
 AUDIT_EXITS='(^|[^_a-zA-Z0-9])(p7_Fail|p7_Die|esl_fatal|exit|abort)[[:space:]]*\('
 check_fatal_audit() {
-  local entry file func body found=""
+  local entry file func rest extra must body found=""
   for entry in $AUDIT_FUNCS; do
-    file=${entry%%:*}; func=${entry#*:}
+    file=${entry%%:*}; rest=${entry#*:}; func=${rest%%:*}; extra=""
+    [ "$rest" != "$func" ] && extra=$(echo "${rest#*:}" | sed 's/,/[[:space:]]*\\(|/g; s/$/[[:space:]]*\\(/')
+    must="^[^:]*:[0-9]*: [[:space:]]+$AUDIT_GUARD(${AUDIT_MUST_CHECK#'^[[:space:]]+('}"   # body lines are <file>:<n>: <text>
+    [ -n "$extra" ] && must="${must%)}|$extra)"
     # A function body runs from "<func>(" at column 0 to the next "}" at column 0.
     body=$(awk -v f="$func" '$0 ~ "^"f"[ \t]*\\(" {on=1} on {print FILENAME":"FNR": "$0} on && /^}/ {exit}' "$ROOT/$file" 2> /dev/null |
            sed -e 's|//.*||' -e 's|/\*.*\*/||g')   # ignore one-line comments
     if [ -z "$body" ]; then found+="      not found: $func in $file"$'\n'; continue; fi
     found+=$(echo "$body" | grep -E -- "$AUDIT_EXITS" | sed "s|^|      exit call in $func: |")$'\n'
-    found+=$(echo "$body" | grep -E -- "$(echo "$AUDIT_MUST_CHECK" | sed 's/^\^/^[^:]*:[0-9]*: /')" | sed "s|^|      unchecked in $func: |")$'\n'
+    found+=$(echo "$body" | grep -E -- "$must" | sed "s|^|      unchecked in $func: |")$'\n'
   done
   found=$(echo "$found" | sed '/^$/d' | sed "s|$ROOT/||")
   if [ -z "$found" ]; then pass "fatal-audit"
@@ -216,6 +242,18 @@ want ftz-daz-off && check_ftz_daz
 # failing on the top strand's p7_Pipeline_LongTarget() call. For each
 # pair it then fails each allocation of p7_pipeline_Create() in turn:
 # each must give NULL, and a new pipeline must then search as before.
+# miint/alloc_failure_build_check.c does the same for the model builder,
+# which miint also runs in process: each allocation of one build, by a
+# builder that has built the model once, must come back as eslEMEM and
+# leave a builder whose next build equals a new builder's; then each of
+# p7_builder_Create()'s (and, for one sequence, of
+# p7_builder_LoadScoreSystem()'s). The builds: globins4 under
+# position-based weights; fn3 under Gerstein/Sonnhammer/Chothia weights;
+# one protein and one DNA sequence (globins4's and MADE1's first) by
+# p7_SingleBuilder(), as hmmbuild --singlemx builds them; and 50001
+# sequences (globins4's, repeated) under position-based weights, which
+# then sample the consensus columns (only the allocations made in
+# esl_msaweight_PB_adv() are failed: there are too many others).
 # alloc-failure-asan runs the same under AddressSanitizer, which reports
 # a heap overflow or use after free that doesn't crash; a report ends
 # the child with exit 86.
@@ -229,7 +267,7 @@ ASAN="-fsanitize=address -fno-omit-frame-pointer"
 run_alloc_failure() { # name dir cflags
   local name=$1 dir=$2 cflags=$3 bin="$2/alloc_failure_check" seqs="$2/globins45_7LESS_DROME.fa"
   local slice="$2/dna_target_300001-306000.fa"
-  local pair model seqfile target mode log rc
+  local log rc rest
   local nbad ncall nok nafter why=""
   if [ -z "$cflags" ]; then build "$dir"; else build "$dir" CFLAGS="-O1 -g $cflags" LDFLAGS="$cflags"; fi ||
     { fail "$name" "build failed"; return; }
@@ -237,6 +275,11 @@ run_alloc_failure() { # name dir cflags
          -I"$ROOT/easel" -o "$bin" "$ROOT/miint/alloc_failure_check.c" "$dir/src/libhmmer.a" "$dir/easel/libeasel.a" \
          "$dir/libdivsufsort/libdivsufsort.a" -lpthread -lm $WRAP; then
     fail "$name" "could not build miint/alloc_failure_check.c"; return
+  fi
+  if ! step "$dir/alloc_failure_build_check.log" ${CC:-cc} -O2 -g -Wall $cflags -I"$dir/src" -I"$dir/easel" -I"$ROOT/src" \
+         -I"$ROOT/easel" -o "$dir/alloc_failure_build_check" "$ROOT/miint/alloc_failure_build_check.c" "$dir/src/libhmmer.a" \
+         "$dir/easel/libeasel.a" "$dir/libdivsufsort/libdivsufsort.a" -lpthread -lm $WRAP,--wrap=esl_msaweight_PB_adv; then
+    fail "$name" "could not build miint/alloc_failure_build_check.c"; return
   fi
   if ! cp "$ROOT/tutorial/globins45.fa" "$seqs" ||
      ! "$dir/easel/miniapps/esl-reformat" fasta "$ROOT/tutorial/7LESS_DROME" >> "$seqs"; then
@@ -246,22 +289,32 @@ run_alloc_failure() { # name dir cflags
          "$ROOT/tutorial/dna_target.fa" > "$slice"; then
     fail "$name" "could not write $slice"; return
   fi
-  for pair in "globins4 $ROOT/tutorial/globins45.fa MYG_ESCGI" "fn3 $seqs 7LESS_DROME" \
-              "MADE1 $slice humanchr1_frag_300001_306000 --long"; do
-    set -- $pair; model=$1; seqfile=$2; target=$3; mode=${4:-}; log="$dir/$model-$target.log"
-    ASAN_OPTIONS=exitcode=86:detect_leaks=0 "$bin" $mode "$ROOT/tutorial/$model.hmm" "$seqfile" "$target" > "$log" 2>&1; rc=$?
+  # One run per line: a label, the driver, then its arguments.
+  local runs="globins4-MYG_ESCGI $bin $ROOT/tutorial/globins4.hmm $ROOT/tutorial/globins45.fa MYG_ESCGI
+fn3-7LESS_DROME $bin $ROOT/tutorial/fn3.hmm $seqs 7LESS_DROME
+MADE1-humanchr1_frag_300001_306000 $bin --long $ROOT/tutorial/MADE1.hmm $slice humanchr1_frag_300001_306000
+build-globins4-pb $dir/alloc_failure_build_check amino pb $ROOT/tutorial/globins4.sto
+build-fn3-gsc $dir/alloc_failure_build_check amino gsc $ROOT/tutorial/fn3.sto
+build-single-amino $dir/alloc_failure_build_check --single amino pb $ROOT/tutorial/globins4.sto
+build-single-dna $dir/alloc_failure_build_check --single dna pb $ROOT/tutorial/MADE1.sto
+build-sample-50001 $dir/alloc_failure_build_check --sample 50001 amino pb $ROOT/tutorial/globins4.sto"
+  local label driver
+  while read -r label driver rest; do
+    log="$dir/$label.log"
+    # shellcheck disable=SC2086 # the arguments are words
+    ASAN_OPTIONS=exitcode=86:detect_leaks=0 $driver $rest > "$log" 2>&1; rc=$?
     case $rc in
       0) ;;
       1) nbad=$(grep -c $'\tFAIL\t' "$log")
          ncall=$(grep -c -E $'\tFAIL\t(crashed|hung|died) in the failing call' "$log")
-         nok=$(grep -c -E $'\tFAIL\treturned (eslOK|a pipeline) after' "$log")
+         nok=$(grep -c -E $'\tFAIL\treturned (eslOK|a pipeline|a builder) after' "$log")
          nafter=$(grep -c -E $'\tFAIL\treturned eslEMEM, then (crashed|hung|died)' "$log")
-         why+="$model on $target, $nbad of $(sed -n 's/^# \([0-9]*\) injections.*/\1/p' "$log") injections failed:"
-         why+=" $ncall crashed in the call, $nok returned eslOK (or a pipeline), $nafter crashed after it,"
+         why+="$label, $nbad of $(sed -n 's/^# \([0-9]*\) injections.*/\1/p' "$log") injections failed:"
+         why+=" $ncall crashed in the call, $nok returned eslOK (or a pipeline or builder), $nafter crashed after it,"
          why+=" $((nbad - ncall - nok - nafter)) other (log: $log); " ;;
-      *) fail "$name" "premise not met for $model on $target: $(tail -n 1 "$log")"; return ;;
+      *) fail "$name" "premise not met for $label: $(tail -n 1 "$log")"; return ;;
     esac
-  done
+  done <<< "$runs"
   if [ -z "$why" ]; then pass "$name"; else fail "$name" "${why%; }"; fi
 }
 check_alloc_failure() {
