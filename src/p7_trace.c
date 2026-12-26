@@ -1287,7 +1287,7 @@ p7_trace_FauxFromMSA(ESL_MSA *msa, int *matassign, int optflags, P7_TRACE **tr)
  
   for (idx = 0; idx < msa->nseq; idx++)
     {
-      if ((tr[idx] = p7_trace_Create())                      == NULL) goto ERROR; 
+      if ((tr[idx] = p7_trace_Create())                      == NULL) { status = eslEMEM; goto ERROR; }
       if ((status  = p7_trace_Append(tr[idx], p7T_B, 0, 0)) != eslOK) goto ERROR;
 
       for (k = 0, rpos = 1, apos = 1; apos <= msa->alen; apos++)
