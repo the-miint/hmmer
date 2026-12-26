@@ -124,7 +124,7 @@ p7_builder_Create(const ESL_GETOPTS *go, const ESL_ALPHABET *abc)
    * reinitialization; this allows run-to-run variation.
    */
 
-  bld->r            = esl_randomness_CreateFast(seed);
+  if ((bld->r       = esl_randomness_CreateFast(seed)) == NULL) goto ERROR;
   bld->do_reseeding = (seed == 0) ? FALSE : TRUE;
 
   if      (go && esl_opt_GetBoolean(go, "--pnone") )     bld->prior = NULL;
