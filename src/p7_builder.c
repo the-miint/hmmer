@@ -594,6 +594,7 @@ relative_weights(P7_BUILDER *bld, ESL_MSA *msa)
   ESL_MSAWEIGHT_CFG *cfg    = esl_msaweight_cfg_Create();
   int                status = eslOK;
 
+  if (cfg == NULL) ESL_FAIL(eslEMEM, bld->errbuf, "failed to set relative weights in alignment");
   cfg->ignore_rf = (bld->arch_strategy == p7_ARCH_HAND ? FALSE : TRUE);  // PB weights use RF consensus columns only if --hand is set. [iss #180]
 
   if      (bld->wgt_strategy == p7_WGT_NONE)                    { esl_vec_DSet(msa->wgt, msa->nseq, 1.); }
