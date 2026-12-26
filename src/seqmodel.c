@@ -83,10 +83,10 @@ p7_Seqmodel(const ESL_ALPHABET *abc, ESL_DSQ *dsq, int M, char *name,
   
   /* Add mandatory annotation
    */
-  p7_hmm_SetName(hmm, name);
-  p7_hmm_AppendComlog(hmm, 1, &logmsg);
+  if ((status = p7_hmm_SetName(hmm, name))            != eslOK) goto ERROR;
+  if ((status = p7_hmm_AppendComlog(hmm, 1, &logmsg)) != eslOK) goto ERROR;
   hmm->nseq     = 1;
-  p7_hmm_SetCtime(hmm);
+  if ((status = p7_hmm_SetCtime(hmm))                 != eslOK) goto ERROR;
   hmm->checksum = 0;
 
   *ret_hmm = hmm;
