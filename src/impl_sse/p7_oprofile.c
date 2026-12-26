@@ -70,6 +70,13 @@ p7_oprofile_Create(int allocM, const ESL_ALPHABET *abc)
   om->twv     = NULL;
   om->rfv     = NULL;
   om->tfv     = NULL;
+  om->name    = NULL;
+  om->acc     = NULL;
+  om->desc    = NULL;
+  om->rf      = NULL;
+  om->mm      = NULL;
+  om->cs      = NULL;
+  om->consensus = NULL;
   om->clone   = 0;
 
   /* level 1 */
@@ -121,10 +128,6 @@ p7_oprofile_Create(int allocM, const ESL_ALPHABET *abc)
   for (x = 0; x < p7_NEVPARAM; x++) om->evparam[x] = p7_EVPARAM_UNSET;
   for (x = 0; x < p7_NCUTOFFS; x++) om->cutoff[x]  = p7_CUTOFF_UNSET;
   for (x = 0; x < p7_MAXABET;  x++) om->compo[x]   = p7_COMPO_UNSET;
-
-  om->name      = NULL;
-  om->acc       = NULL;
-  om->desc      = NULL;
 
   /* in a P7_OPROFILE, we always allocate for the optional RF, CS annotation.  
    * we only rely on the leading \0 to signal that it's unused, but 
