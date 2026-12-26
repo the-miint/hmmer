@@ -90,6 +90,7 @@ In an existing clone, run `git submodule update --init`.
 | `4345bf7d` | upstream `abb1a37e` (#363's follow-up) | The fix `1c51fcee` made, in upstream's lines: the conflict is resolved to them, keeping `147d67a4`'s check of `p7_hmmwindow_init()`, so only comments change. | `alloc-failure` and `alloc-failure-asan`, the long-target pair. |
 | `ac5c8f4e` | miint (tool only) | `oracle_nhmmer` settles each profile before its search, as duckdb-miint's search does, unless `--nonull2` is given (see "`oracle_nhmmer`" below): nhmmer's profile otherwise carries state from one window to the next. | On 600 MADE1 copies, 115 of 1220 rows move in their last float bits; `oracle_check.sh` still agrees with `nhmmer --cpu 0` on all 28 cases. |
 | `fd58106c` | miint (tool only) | `miint/oracle_hmmbuild.c`, duckdb-miint's parity oracle for building models (see "`oracle_hmmbuild`" below). | Its model files equal `hmmbuild`'s on 52 runs, below. |
+| `3995a067` | miint (tests only) | Tests for the model builder, which duckdb-miint runs in process: `fatal-audit` gains the builder's path (and per-function must-check calls, and a bare call as an `if`'s body); `alloc-failure` and `alloc-failure-asan` gain `miint/alloc_failure_build_check.c` (see Testing). | Fail before the fixes that follow: `fatal-audit`, 7 sites; `alloc-failure`, 77 of 148 injections (globins4, PB weights), 1016 of 1109 (fn3, GSC weights), 34 of 102 (each single sequence), 5 of 34 (PB's sampling branch), most of them crashes. |
 
 Housekeeping commits sit among them: `.gitignore` entries, a refactor of the parser tests' shared must-fail check
 into `expect_eformat()`, this README, and a submodule bump for the Easel README.
@@ -116,11 +117,11 @@ any directory) covers the cases a test driver cannot set up for itself. It build
 
 | Check | What it proves | Needs |
 |---|---|---|
-| `fatal-audit` | The functions listed below contain no process exit (`p7_Fail`, `p7_Die`, `esl_fatal`, `exit`, `abort`) and no bare call that drops a status that must be checked. | — |
+| `fatal-audit` | The functions listed below contain no process exit (`p7_Fail`, `p7_Die`, `esl_fatal`, `exit`, `abort`) and no bare call that drops a status that must be checked, alone or as the whole body of an `if` or `else`. | — |
 | `ubsan-float-cast` | `hmmsearch` on the tutorial globins makes no out-of-range float-to-integer cast. | gcc or clang with `-fsanitize=float-cast-overflow` |
 | `emcc-build` | Easel, libdivsufsort and `libhmmer.a` (with `impl_sse`) compile for WebAssembly with `--enable-sse` and `-msimd128 -msse -msse2`, and configure enabled the SSE code. | `emconfigure`/`emcc` on `PATH` (tested with emsdk 6.0.9 and 3.1.71) |
 | `ftz-daz-off` | `impl_Init()` leaves FTZ and DAZ off. `miint/ftzdaz_check.c`, built with `-msse3` (the case where stock 3.4 set DAZ), calls it and reads MXCSR back. | an x86 host |
-| `alloc-failure` | Each allocation of one `p7_Pipeline()` call, failed in turn by `miint/alloc_failure_check.c`, returns `eslEMEM` without a crash, and the pipeline, reused, then searches as a new one does. globins4 vs globins45 (19 allocations), and fn3 vs globins45 plus 7LESS_DROME (42). With `--long`, the same for one `p7_Pipeline_LongTarget()` call, with later searches on both strands: MADE1 vs residues 300001..306000 of `dna_target.fa` (116). For each pair, each of `p7_pipeline_Create()`'s 59 allocations then gives NULL, and a new pipeline searches as before. | a linker with `--wrap` (GNU ld, lld) |
+| `alloc-failure` | Each allocation of one `p7_Pipeline()` call, failed in turn by `miint/alloc_failure_check.c`, returns `eslEMEM` without a crash, and the pipeline, reused, then searches as a new one does. globins4 vs globins45 (19 allocations), and fn3 vs globins45 plus 7LESS_DROME (42). With `--long`, the same for one `p7_Pipeline_LongTarget()` call, with later searches on both strands: MADE1 vs residues 300001..306000 of `dna_target.fa` (116). For each pair, each of `p7_pipeline_Create()`'s 59 allocations then gives NULL, and a new pipeline searches as before. The model builder, by `miint/alloc_failure_build_check.c`: each allocation of one build, by a builder that has built the model once, failed in turn, returns `eslEMEM` without a crash, and the builder's next build equals a new builder's; then each of `p7_builder_Create()`'s 28, which must give NULL. The builds: globins4 under position-based weights (120 allocations), fn3 under Gerstein/Sonnhammer/Chothia weights (1081), one protein and one DNA sequence by `p7_SingleBuilder()` (63 each, then each of `p7_builder_LoadScoreSystem()`'s 11), and 50001 sequences under position-based weights, which then sample the consensus columns (the 6 allocations made in `esl_msaweight_PB_adv()`). | a linker with `--wrap` (GNU ld, lld) |
 | `alloc-failure-asan` | The same under AddressSanitizer, which also catches a heap overflow or use after free that doesn't crash. | as above, and `-fsanitize=address` |
 | `longtarget-scratch` | With one pipeline and MADE1 (`miint/longtarget_scratch_check.c`), six calls on alternating strands of a random 150-residue sequence, in which SSV finds no windows, allocate no block whose size grows with the model (the emission array, an optimized profile's blocks) and zero no emission array, the first call included. Then six calls on `dna_target.fa`, which has windows, allocate no optimized profile, and each finds the first call's hits on its strand. 3box, 2OG-FeII_Oxy_3-nt and MADE1, searched one after another on the same pipeline, each find what a new pipeline finds. | a linker with `--wrap` |
 | `tophits-reuse-decl` | `hmmer.h` declares `p7_tophits_Reuse()`: `miint/tophits_reuse_decl.c` calls it with only `hmmer.h`, compiled with `-Werror=implicit-function-declaration`. | — |
@@ -145,10 +146,26 @@ fails. Easel's environment checks are in `easel/miint/check.sh`. The two scripts
   (`vitfilter.c`)
 - `src/p7_scoredata.c`: `p7_hmm_ScoreDataCreate`, `scoredata_GetSSVScoreArrays`, `p7_hmm_ScoreDataComputeRest`
 - `src/p7_maxlength.c`: `p7_Builder_MaxLength`
+- `src/p7_builder.c`: `p7_builder_Create`, `p7_builder_LoadScoreSystem`, `p7_Builder`, `p7_SingleBuilder`, and the
+  steps `validate_msa`, `relative_weights`, `build_model`, `effective_seqnumber`, `parameterize`, `annotate`,
+  `calibrate`
+- `src/p7_hmm.c`: `p7_hmm_Create`; `src/seqmodel.c`: `p7_Seqmodel`
+- `easel/esl_msaweight.c`: `esl_msaweight_GSC`, `esl_msaweight_PB_adv`
 
 The first four are the search paths patched first. The next eight are the profile parser that duckdb-miint reads
-models with. The rest are nhmmer's long-target search. As duckdb-miint reaches more of HMMER, each function it adds
-to its in-process path joins this list, along with any must-check calls in `AUDIT_MUST_CHECK`.
+models with. Then come nhmmer's long-target search, and the model builder: its entry points, its steps, and the
+functions on its path that dropped a status, Easel's among them (`easel/` is in this tree, and Easel's own
+`miint/check.sh` has no such audit). As duckdb-miint reaches more of HMMER, each function it adds to its in-process
+path joins this list, along with any must-check calls in `AUDIT_MUST_CHECK`. A call whose status must be checked in
+one function only goes in that function's entry, as a third field (`<file>:<function>:<call>,...`): the builder's
+`p7_hmm_SetName()`, `p7_hmm_AppendComlog()`, `p7_hmm_SetCtime()`, `p7_hmm_CreateBody()`,
+`esl_tree_SetCladesizes()` and `consensus_by_sample()`. The profile parser drops `p7_hmm_SetName()`'s status (and
+`p7_hmm_SetAccession()`'s and `p7_hmm_SetDescription()`'s) and is left so: duckdb-miint reports the exception the
+failed call raises (`ThrowIfReadFailed()` in its `src/HmmerProfile.cpp`).
+
+The builder's path was found by following its calls in the disassembly of an `-O0 -fno-inline` build (in
+duckdb-miint's plan for building models): 320 functions from its entry points, none reaching a process exit on the
+path duckdb-miint takes. `alloc-failure` covers the callees this list leaves out.
 
 The check reads only the bodies of the functions listed, not their callees. It would not have caught the `ALPH
 custom` exit (`03533844`), which happened one call down, inside Easel's `esl_alphabet_Create()`. That
