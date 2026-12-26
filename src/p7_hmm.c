@@ -52,7 +52,7 @@ p7_hmm_Create(int M, const ESL_ALPHABET *abc)
   P7_HMM *hmm = NULL;
 
   if ((hmm = p7_hmm_CreateShell()) == NULL) return NULL;
-  p7_hmm_CreateBody(hmm, M, abc);
+  if (p7_hmm_CreateBody(hmm, M, abc) != eslOK) { p7_hmm_Destroy(hmm); return NULL; }
   return hmm;
 }  
 
@@ -141,10 +141,10 @@ p7_hmm_CreateBody(P7_HMM *hmm, int M, const ESL_ALPHABET *abc)
 
   /* level 1 */
   ESL_ALLOC(hmm->t,    (M+1) * sizeof(float *));
-  ESL_ALLOC(hmm->mat,  (M+1) * sizeof(float *));
-  ESL_ALLOC(hmm->ins,  (M+1) * sizeof(float *));
   hmm->t[0]   = NULL;
+  ESL_ALLOC(hmm->mat,  (M+1) * sizeof(float *));
   hmm->mat[0] = NULL;
+  ESL_ALLOC(hmm->ins,  (M+1) * sizeof(float *));
   hmm->ins[0] = NULL;
 
   /* level 2 */
