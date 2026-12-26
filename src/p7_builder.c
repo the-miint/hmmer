@@ -750,8 +750,8 @@ annotate(P7_BUILDER *bld, const ESL_MSA *msa, P7_HMM *hmm)
   int status;
 
   /* Name. */
-  if (msa->name) p7_hmm_SetName(hmm, msa->name);  
-  else ESL_XFAIL(eslEINVAL, bld->errbuf, "Unable to name the HMM.");
+  if (msa->name == NULL) ESL_XFAIL(eslEINVAL, bld->errbuf, "Unable to name the HMM.");
+  if ((status = p7_hmm_SetName(hmm, msa->name)) != eslOK) ESL_XFAIL(status, bld->errbuf, "Failed to record MSA name");
 
   if ((status = p7_hmm_SetAccession  (hmm, msa->acc))           != eslOK) ESL_XFAIL(status, bld->errbuf, "Failed to record MSA accession");
   if ((status = p7_hmm_SetDescription(hmm, msa->desc))          != eslOK) ESL_XFAIL(status, bld->errbuf, "Failed to record MSA description");
