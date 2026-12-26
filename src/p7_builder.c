@@ -220,7 +220,7 @@ p7_builder_LoadScoreSystem(P7_BUILDER *bld, const char *matrix, double popen, do
   status = esl_scorematrix_ProbifyGivenBG(bld->S, f, f, &slambda, &(bld->Q));
   if      (status == eslEINVAL)  ESL_XFAIL(eslEINVAL, bld->errbuf, "built-in score matrix %s has no valid solution for lambda", matrix);
   else if (status == eslENOHALT) ESL_XFAIL(eslEINVAL, bld->errbuf, "failed to solve score matrix %s for lambda", matrix);
-  else if (status != eslOK)      ESL_XFAIL(eslEINVAL, bld->errbuf, "unexpected error in solving score matrix %s for probability parameters", matrix);
+  else if (status != eslOK)      ESL_XFAIL(status,    bld->errbuf, "unexpected error in solving score matrix %s for probability parameters", matrix);
 
   /* Convert joint probabilities P(ab) to conditionals P(b|a) */
   esl_scorematrix_JointToConditionalOnQuery(bld->abc, bld->Q);
