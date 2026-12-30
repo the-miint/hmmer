@@ -402,29 +402,32 @@ check_tophits_reuse_decl() {
 }
 want tophits-reuse-decl && check_tophits_reuse_decl
 
-# --- maxlength-link: p7_Builder_MaxLength() without p7_builder.c --------
-# miint computes a model's MAXL when it has none, as nhmmer does, but
-# compiles HMMER's search files, not the model builder, whose
-# p7_builder.c needs Easel files miint doesn't compile. MIINT_SOURCES is
-# the list in duckdb-miint's cmake/deps/hmmer.cmake (keep them in step;
-# IMPL and SIMD stand for configure's impl_sse or impl_neon), with
-# src/p7_maxlength.c, the file p7_Builder_MaxLength() moves to.
+# --- maxlength-link: p7_Builder_MaxLength() in the files miint compiles --
+# miint computes a model's MAXL when it has none, as nhmmer does.
+# MIINT_SOURCES is the list in duckdb-miint's cmake/deps/hmmer.cmake (keep
+# them in step; IMPL and SIMD stand for configure's impl_sse or impl_neon).
+# It has the model builder since miint builds models, so the check no
+# longer shows that MAXL links without p7_builder.c, only that it links.
 # miint/maxlength_check.c is linked against an archive of only those
 # objects, then run on MADE1.hmm and on a copy without its MAXL line:
 # both must give MADE1's MAXL, 426.
 MIINT_SOURCES="
-src/emit.c src/errors.c src/evalues.c src/fm_alphabet.c src/fm_general.c src/fm_sse.c src/fm_ssv.c
-src/generic_decoding.c src/generic_fwdback.c src/generic_optacc.c src/hmmer.c src/logsum.c src/modelconfig.c
-src/modelstats.c src/p7_alidisplay.c src/p7_bg.c src/p7_domain.c src/p7_domaindef.c src/p7_gmx.c src/p7_hit.c
-src/p7_hmm.c src/p7_hmmfile.c src/p7_hmmwindow.c src/p7_maxlength.c src/p7_pipeline.c src/p7_profile.c
-src/p7_scoredata.c src/p7_spensemble.c src/p7_tophits.c src/p7_trace.c src/tracealign.c
+src/build.c src/emit.c src/errors.c src/evalues.c src/eweight.c src/fm_alphabet.c src/fm_general.c
+src/fm_sse.c src/fm_ssv.c src/generic_decoding.c src/generic_fwdback.c src/generic_optacc.c src/hmmer.c
+src/logsum.c src/modelconfig.c src/modelstats.c src/p7_alidisplay.c src/p7_bg.c src/p7_builder.c
+src/p7_domain.c src/p7_domaindef.c src/p7_gmx.c src/p7_hit.c src/p7_hmm.c src/p7_hmmfile.c src/p7_hmmwindow.c
+src/p7_maxlength.c src/p7_pipeline.c src/p7_prior.c src/p7_profile.c src/p7_scoredata.c src/p7_spensemble.c
+src/p7_tophits.c src/p7_trace.c src/seqmodel.c src/tracealign.c
 src/IMPL/decoding.c src/IMPL/fwdback.c src/IMPL/io.c src/IMPL/msvfilter.c src/IMPL/null2.c src/IMPL/optacc.c
 src/IMPL/p7_omx.c src/IMPL/p7_oprofile.c src/IMPL/ssvfilter.c src/IMPL/stotrace.c src/IMPL/vitfilter.c
 easel/easel.c easel/esl_alphabet.c easel/esl_arr2.c easel/esl_arr3.c easel/esl_bitfield.c easel/esl_cluster.c
-easel/esl_dirichlet.c easel/esl_exponential.c easel/esl_fileparser.c easel/esl_getopts.c easel/esl_gumbel.c
-easel/esl_hmm.c easel/esl_keyhash.c easel/esl_mem.c easel/esl_minimizer.c easel/esl_msa.c easel/esl_rand64.c
-easel/esl_random.c easel/esl_randomseq.c easel/esl_sq.c easel/esl_SIMD.c easel/esl_ssi.c easel/esl_stack.c
-easel/esl_stats.c easel/esl_stopwatch.c easel/esl_vectorops.c easel/esl_wuss.c
+easel/esl_composition.c easel/esl_dirichlet.c easel/esl_distance.c easel/esl_dmatrix.c easel/esl_exponential.c
+easel/esl_fileparser.c easel/esl_getopts.c easel/esl_graph.c easel/esl_gumbel.c easel/esl_hmm.c
+easel/esl_keyhash.c easel/esl_matrixops.c easel/esl_mem.c easel/esl_minimizer.c easel/esl_mixdchlet.c
+easel/esl_msa.c easel/esl_msacluster.c easel/esl_msaweight.c easel/esl_quicksort.c easel/esl_rand64.c
+easel/esl_random.c easel/esl_randomseq.c easel/esl_ratematrix.c easel/esl_rootfinder.c easel/esl_scorematrix.c
+easel/esl_sq.c easel/esl_SIMD.c easel/esl_ssi.c easel/esl_stack.c easel/esl_stats.c easel/esl_stopwatch.c
+easel/esl_tree.c easel/esl_vectorops.c easel/esl_wuss.c
 "
 check_maxlength_link() {
   local name="maxlength-link" lib="$PLAIN/libmiint_hmmer.a" bin="$PLAIN/maxlength_check" noml="$PLAIN/MADE1_noMAXL.hmm"
